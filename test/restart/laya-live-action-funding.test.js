@@ -236,3 +236,50 @@ test('live action preparation preserves terminal failure cooldown and retry limi
         assert.equal(f.calls.broadcasts, count === 3 ? 0 : 1);
     });
 });
+
+test('stopped cleanup succeeds when automatic external activity refreshes verifiedAt without real state drift, and aborts on real drift', async t => {
+    for (const drift of [false, 'cash', 'block']) await t.test(drift ? `real_${drift}_drift_aborts` : 'verifiedAt_only_proceeds', async t => {
+        const f = fixture(t);
+        f.values.balance = hex(ethers.utils.parseEther('1'));
+        f.engine.settings = { ...f.engine.settings, automaticManualActivity: true };
+        f.engine.broker.settings = f.engine.settings;
+        f.state.stopped = { reason: 'live_book_feed_gap', at: Date.now() - 1 };
+        f.state.externalWalletActivity = {
+            cashDelta: 0, receipts: [], capitalAllocated: 0, zeroPayoutInventory: [],
+            reason: 'automatic_external_wallet_activity',
+            automatic: { schema: 1, checkpoint: { blockNumber: 100, blockHash }, holdings: [],
+                verifiedAt: Date.now() - 5000, finalBlockNumber: 100, finalBlockHash: blockHash,
+                seed: { checkpoint: { blockNumber: 90, blockHash }, holdings: {}, source: 'flat_strategy_epoch' },
+                externalCashDelta: 0, depositAmount: 0 },
+        };
+        f.engine.broker.readWallet = async () => {
+            f.calls.wallets++;
+            f.state.externalWalletActivity.automatic.verifiedAt = Date.now() + 1;
+            if (drift === 'cash') f.state.externalWalletActivity.cashDelta = 1;
+            if (drift === 'block') f.state.externalWalletActivity.automatic.checkpoint.blockNumber = 101;
+            return true;
+        };
+        await f.engine.tick();
+        assert.equal(f.calls.prepares, drift ? 0 : 1);
+        assert.equal(f.calls.broadcasts, drift ? 0 : 1);
+        assert.equal(f.position.actions.length, drift ? 0 : 1);
+        assert.equal(f.position.actions[0]?.status, drift ? undefined : 'pending');
+        assert.equal(f.state.stopped.reason, 'live_book_feed_gap');
+    });
+});
+
+test('reconcileAutoRedemptions skips pending bot-owned redeem action hashes without auto_redeem_unproven or protocol hijacking', async t => {
+    const f = fixture(t);
+    f.values.balance = hex(ethers.utils.parseEther('1'));
+    await f.engine.tick();
+    assert.equal(f.position.actions.length, 1);
+    const ownHash = f.position.actions[0].hash;
+    f.client.listAutoRedemptions = async () => [ownHash];
+    f.advance(1000);
+    await f.engine.tick();
+    assert.equal(f.position.actions.length, 1);
+    assert.equal(f.position.actions[0].status, 'pending');
+    assert.equal(f.position.autoRedeemRetry, undefined);
+    assert.equal(f.events.some(event => event.type === 'auto_redeem_retry'), false);
+    assert.equal(f.engine.broker.autoRedeemScan.clear, true);
+});

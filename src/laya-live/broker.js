@@ -549,9 +549,12 @@ export class LayaLiveBroker extends LiveBroker {
             }
             if (!position.payout) return;
             const candidates = await this.client.listAutoRedemptions(position.market, position.openedAt);
-            let unresolved = candidates.filter(hash => !accounted(position, hash)).length > 16;
-            for (const hash of candidates.filter(hash => !accounted(position, hash)).slice(0, 16)) {
-                if (accounted(position, hash)) continue;
+            const tracked = hash => accounted(position, hash)
+                || position.actions.some(action => action.kind === 'redeem' && action.hash?.toLowerCase() === hash.toLowerCase());
+            const pendingCandidates = candidates.filter(hash => !tracked(hash));
+            let unresolved = pendingCandidates.length > 16;
+            for (const hash of pendingCandidates.slice(0, 16)) {
+                if (tracked(hash)) continue;
                 const receipt = await this.client.verifiedReceipt(hash, this.reconcileBlock);
                 const proof = verifyAutoRedeemReceipt({ position, wallet: this.settings.wallet,
                     block: this.reconcileBlock, payout: position.payout, receipt });
@@ -721,10 +724,12 @@ export class LayaLiveBroker extends LiveBroker {
         let stage = 'resolution';
         try {
             const position = this.position, snapshot = this.reconciledSnapshot, scan = this.autoRedeemScan;
+            const externalActivity = value => !value?.automatic ? value
+                : { ...value, automatic: { ...value.automatic, verifiedAt: null } };
             const unchanged = () => JSON.stringify([this.store.state.stopped, this.store.state.reconciliationFaults,
                 position, this.store.state.cash, this.store.state.walletStart, this.store.state.walletCashDelta,
-                this.store.state.externalWalletActivity, this.store.state.profitTaking, this.store.state.profitTakingControl,
-                expectedWalletBalance(this.store.state)]);
+                externalActivity(this.store.state.externalWalletActivity), this.store.state.profitTaking,
+                this.store.state.profitTakingControl, expectedWalletBalance(this.store.state)]);
             const before = unchanged();
             const ready = () => this.position === position && this.reconciledSnapshot === snapshot
                 && this.autoRedeemScan === scan && this.stoppedRedeemReady(now) && unchanged() === before;

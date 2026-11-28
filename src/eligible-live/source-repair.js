@@ -46,6 +46,21 @@ function verifyPredecessorLineage(state, approval, firstPrevious = migrationOf(a
     });
 }
 
+function settledAwaitingProtocolRedemption(state) {
+    const position = state.position, order = position?.orders?.[0];
+    return record(position) && position.uncertain === false && position.pendingTrades === false
+        && Array.isArray(position.actions) && position.actions.length === 0
+        && Array.isArray(position.orders) && position.orders.length === 1
+        && record(order) && order.status === 'complete' && order.receiptProvenComplete === true
+        && order.side === 'BUY' && order.kind === 'taker'
+        && !order.queryRetry && !order.cancelRetry && !order.awaitingReceipt
+        && Array.isArray(position.payout) && position.payout.length === 2
+        && [[1, 0], [0, 1]].some(row => row.every((value, index) => value === position.payout[index]))
+        && (record(position.autoRedeemWait) && Number.isFinite(position.autoRedeemWait.since)
+            || position.autoRedeemWait == null && record(state.stopped))
+        && (!state.reconciliationFaults || !Object.keys(state.reconciliationFaults).length);
+}
+
 // Run under the pilot lock with the service stopped. Only runtime lineage moves;
 // the ordinary reconciler must still prove and complete any empty reservation.
 export function prepareBaseSourceRepair(state, config, now = Date.now()) {
@@ -59,7 +74,7 @@ export function prepareBaseSourceRepair(state, config, now = Date.now()) {
         || !Number.isSafeInteger(operation.enabledAt) || operation.enabledAt < state.startedAt
         || operation.enabledAt > approval.approvedAt
         || !externalActivityCandidate(config, state)
-        || state.position != null && state.position.orders.length !== 0
+        || state.position != null && state.position.orders.length !== 0 && !settledAwaitingProtocolRedemption(state)
         || state.profitTaking?.pending != null || state.profitTakingControl?.operation != null
         || !state.ai?.providers || Object.values(state.ai.providers).some(provider => !provider || provider.pending)
         || state.continuousOperationHistory != null && !Array.isArray(state.continuousOperationHistory)

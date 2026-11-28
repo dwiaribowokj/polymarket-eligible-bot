@@ -12,7 +12,11 @@ const hash = `0x${'a'.repeat(64)}`, redeemHash = `0x${'b'.repeat(64)}`;
 const blockHash = `0x${'c'.repeat(64)}`, orderId = `0x${'d'.repeat(64)}`, conditionId = `0x${'e'.repeat(64)}`;
 const zero = ethers.constants.AddressZero, zeroHash = ethers.constants.HashZero;
 const collateral = '0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174';
-const operator = CONTRACTS.autoRedeemOperator;
+const operator = CONTRACTS.autoRedeemOperator, collateralAdapter = CONTRACTS.collateralAdapter;
+const safe = new ethers.utils.Interface([
+    'event ExecutionSuccess(bytes32 txHash,uint256 payment)',
+    'event ExecutionFailure(bytes32 txHash,uint256 payment)',
+]);
 const erc20 = new ethers.utils.Interface(['event Transfer(address indexed from,address indexed to,uint256 value)']);
 const ctf = new ethers.utils.Interface([
     'event TransferSingle(address indexed operator,address indexed from,address indexed to,uint256 id,uint256 value)',
@@ -489,4 +493,52 @@ test('interleaved or duplicate payout segments cannot attribute another wallet p
         log(ctf, 'PayoutRedemption', CONTRACTS.conditionalTokens,
             [operator, collateral, zeroHash, conditionId, [1, 2], 5000000], 14));
     assert.equal(verifyAutoRedeemReceipt(duplicate), null);
+});
+
+function safeRedeemInput(payoutCash = 5000000) {
+    const input = redeemInput();
+    input.payout = payoutCash ? [0, 1] : [1, 0];
+    input.receipt = {
+        transactionHash: redeemHash, to: wallet, from: other, blockHash, status: 1, confirmations: 3, blockNumber: 100,
+        logs: [
+            log(ctf, 'TransferBatch', CONTRACTS.conditionalTokens, [collateralAdapter, wallet, collateralAdapter, ['1', '2'], [0, 5000000]], 10),
+            tokenLog(collateralAdapter, zero, '2', 5000000, 11, collateralAdapter),
+            log(ctf, 'PayoutRedemption', CONTRACTS.conditionalTokens,
+                [collateralAdapter, collateral, zeroHash, conditionId, [1, 2], payoutCash], 13),
+            cashLog(zero, wallet, payoutCash, 16),
+            log(safe, 'ExecutionSuccess', wallet, [zeroHash, 0], 20),
+        ],
+    };
+    return input;
+}
+
+test('Safe-relayed collateralAdapter redemption binds owner transfer, burn, payout, pUSD mint, and trailing zero-payment Safe ExecutionSuccess', () => {
+    for (const [payoutCash, expectedCash] of [[5000000, 5], [0, 0]]) {
+        const input = safeRedeemInput(payoutCash), before = clone(input);
+        assert.deepEqual(verifyAutoRedeemReceipt(input), {
+            hash: redeemHash, hashes: [redeemHash], blockNumber: 100, blockHash,
+            cash: expectedCash, holdings: [0, -5],
+        });
+        assert.deepEqual(input, before);
+    }
+});
+
+test('Safe-relayed collateralAdapter redemption fails closed on wrong Safe target, missing/failed/paid ExecutionSuccess, owned actions, or extra movements', () => {
+    for (const mutate of [
+        input => { input.receipt.to = other; },
+        input => { delete input.receipt.to; },
+        input => { input.receipt.logs.pop(); },
+        input => { input.receipt.logs[4] = log(safe, 'ExecutionFailure', wallet, [zeroHash, 0], 20); },
+        input => { input.receipt.logs[4] = log(safe, 'ExecutionSuccess', wallet, [zeroHash, 1], 20); },
+        input => { input.receipt.logs.splice(3, 2, log(safe, 'ExecutionSuccess', wallet, [zeroHash, 0], 15), cashLog(zero, wallet, 5000000, 16)); },
+        input => { input.receipt.logs.push(log(safe, 'ExecutionSuccess', wallet, [zeroHash, 0], 21)); },
+        input => { input.position.actions.push({ kind: 'redeem', status: 'pending', hash: redeemHash.toUpperCase() }); },
+        input => { input.position.actions.push({ kind: 'redeem', status: 'unknown', hash: redeemHash }); },
+        input => { input.receipt.logs.push(cashLog(other, wallet, 1, 21)); },
+        input => { input.receipt.logs.push(tokenLog(wallet, other, '1', 1, 21)); },
+    ]) {
+        const input = safeRedeemInput();
+        mutate(input);
+        assert.equal(verifyAutoRedeemReceipt(input), null);
+    }
 });

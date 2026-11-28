@@ -948,3 +948,79 @@ test('base_period_profit_taking_policy migrates to 13.5/8.5/5 after lead veto an
     assert.equal(afterNext.continuousOperationHistory.at(-2).reasonVerified, 'base_period_profit_taking_policy');
     assert.equal(afterNext.continuousOperationHistory.at(-1).reasonVerified, 'base_period_source_repair');
 });
+
+function settledProtocolWaitFixture(t) {
+    const f = fixture(t);
+    const market = { ...f.state.position.market, slug: 'btc-updown-5m-awaiting-redeem', tokens: ['1', '2'] };
+    f.state.position = newPosition(market, { cost: 3.85 }, f.state, 1500);
+    Object.assign(f.state.position, {
+        uncertain: false,
+        pendingTrades: false,
+        holdings: [5, 0],
+        bought: [5, 0],
+        entryCost: 3.85,
+        fees: 0.05,
+        actions: [],
+        payout: [1, 0],
+        orders: [{
+            orderId: `0x${'1'.repeat(64)}`,
+            tokenId: '1',
+            index: 0,
+            side: 'BUY',
+            kind: 'taker',
+            price: 0.76,
+            shares: 5,
+            filled: 5,
+            settled: 5,
+            status: 'complete',
+            receiptProvenComplete: true,
+        }],
+        autoRedeemWait: { since: 1900, block: 55, expectedPUSD: 10.25, actualPUSD: 15.25, holdings: [5, 0], payout: [1, 0] },
+    });
+    f.state.stopped = { reason: 'live_book_feed_gap', at: 1700 };
+    f.state.reconciliationFaults = {};
+    f.state.entryHolds = { external_activity: { retryable: true, error: { code: 'external_activity_inventory_negative' } } };
+    f.repin();
+    return f;
+}
+
+test('base source repair admits a settled BUY position awaiting protocol redemption without altering accounting', t => {
+    const f = settledProtocolWaitFixture(t), config = f.bind(), before = structuredClone(f.state);
+    const next = prepareBaseSourceRepair(f.state, config, 2100);
+    assert.deepEqual(f.state, before);
+    assert.equal(next.continuousOperation.runtimeId, config.runtimeId);
+    assert.equal(next.continuousOperationHistory.length, 1);
+    assert.deepEqual(next.position, before.position);
+    assert.deepEqual(next.stopped, before.stopped);
+    assert.deepEqual(next.entryHolds, before.entryHolds);
+    assert.equal(next.cash, before.cash);
+});
+
+test('base source repair also admits a stopped settled BUY position before autoRedeemWait is set', t => {
+    const f = settledProtocolWaitFixture(t);
+    f.state.position.autoRedeemWait = null;
+    f.state.entryHolds = {};
+    f.repin();
+    const config = f.bind(), before = structuredClone(f.state);
+    const next = prepareBaseSourceRepair(f.state, config, 2100);
+    assert.deepEqual(f.state, before);
+    assert.equal(next.continuousOperation.runtimeId, config.runtimeId);
+    assert.deepEqual(next.position, before.position);
+    assert.deepEqual(next.stopped, before.stopped);
+});
+
+test('settled BUY position source repair rejects active position without autoRedeemWait, pending actions, faults, missing payout, or unproven order', async t => {
+    const cases = {
+        'missing autoRedeemWait without stop': f => { delete f.state.position.autoRedeemWait; f.state.stopped = null; },
+        'non-empty actions': f => { f.state.position.actions.push({ kind: 'redeem', status: 'pending' }); },
+        'reconciliation fault': f => { f.state.reconciliationFaults = { action_receipt_unconfirmed: { count: 1 } }; },
+        'missing payout': f => { delete f.state.position.payout; },
+        'unproven order': f => { f.state.position.orders[0].receiptProvenComplete = false; },
+    };
+    for (const [name, mutate] of Object.entries(cases)) await t.test(name, t => {
+        const f = settledProtocolWaitFixture(t);
+        mutate(f);
+        f.repin();
+        assert.throws(() => prepareBaseSourceRepair(f.state, f.bind(), 2100), /eligible_source_repair_unproven/);
+    });
+});
