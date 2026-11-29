@@ -19,11 +19,16 @@ const lossIdentity = (state, rowIndex, rowSha256) => digest({ baseline: state.ba
 export function lossProtectionPolicy(policy) {
     const value = policy?.lossProtection;
     if (value === undefined) return null;
+    const expected = policy.thresholdUsd === 13.5 && policy.retainUsd === 8.5
+        ? { beforeTradeMinUsd: 13, afterLossMinUsd: 9, amountUsd: 5 }
+        : { beforeTradeMinUsd: 14, afterLossMinUsd: 10, amountUsd: 5 };
     if (policy.trigger !== 'wallet_balance' || !value || typeof value !== 'object' || Array.isArray(value)
         || Object.keys(value).sort().join(',') !== 'afterLossMinUsd,amountUsd,beforeTradeMinUsd'
-        || value.beforeTradeMinUsd !== 14 || value.afterLossMinUsd !== 10 || value.amountUsd !== 5)
+        || value.beforeTradeMinUsd !== expected.beforeTradeMinUsd
+        || value.afterLossMinUsd !== expected.afterLossMinUsd
+        || value.amountUsd !== expected.amountUsd)
         throw new Error('invalid_profit_taking_policy');
-    return { beforeTradeMinUsd: 14, afterLossMinUsd: 10, amountUsd: 5 };
+    return expected;
 }
 
 export function validateLossProtectionState(state, policy) {
@@ -54,8 +59,9 @@ function walletEvidence(value) {
 // Only the latest completed, receipt-backed loss can authorize the exception.
 // The saved post-loss balance prevents a later deposit reviving an old loss.
 export function lossWithdrawalCandidate(state, policy, context = {}) {
-    const marker = validateLossProtectionState(state, policy);
-    if (!marker || state.position || !state.completed.length) return null;
+    const lp = lossProtectionPolicy(policy), marker = validateLossProtectionState(state, policy);
+    if (!lp || !marker || state.position || !state.completed.length) return null;
+    const beforeMinUnits = units(lp.beforeTradeMinUsd), afterMinUnits = units(lp.afterLossMinUsd);
     try {
         const rowIndex = state.completed.length - 1, row = state.completed[rowIndex];
         const evidence = row.entrySignal?.lossProtection, before = evidence?.before, after = evidence?.after;
@@ -68,7 +74,7 @@ export function lossWithdrawalCandidate(state, policy, context = {}) {
             || [before, after].some(proof => units(proof.balance) !== units(state.walletStart)
                 + units(proof.walletCashDelta) + units(proof.externalCashDelta)
                 + units(proof.totalDeposited) - units(proof.totalTokenDebited))
-            || units(before.balance) < 14000000n || units(after.balance) <= 10000000n
+            || units(before.balance) < beforeMinUnits || units(after.balance) <= afterMinUnits
             || units(after.balance) - units(before.balance) !== units(after.walletCashDelta) - units(before.walletCashDelta)
             || ['externalCashDelta', 'totalDeposited', 'totalTokenDebited'].some(key => units(before[key]) !== units(after[key]))
             || units(after.externalCashDelta) !== units(state.externalWalletActivity?.cashDelta ?? 0)
@@ -93,7 +99,7 @@ export function lossWithdrawalCandidate(state, policy, context = {}) {
                 || operation.lossId !== lossId || !['address_requested', 'address_ready'].includes(operation.stage)) return null;
         }
         const current = context.walletBalance ?? context.expectedWalletBalance;
-        if (current !== undefined && units(current) <= 10000000n) return null;
+        if (current !== undefined && units(current) <= afterMinUnits) return null;
         return { lossId, rowIndex, rowSha256, beforeTradeWallet: before.balance, afterLossWallet: after.balance };
     } catch { return null; }
 }

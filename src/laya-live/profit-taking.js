@@ -27,6 +27,11 @@ export function loadProfitTakingConfig(env = process.env) {
     if (!['true', 'false'].includes(enabled)) fail('invalid_profit_taking_enabled');
     const trigger = env.LAYA_PROFIT_TRIGGER || 'realized_profit';
     if (!['realized_profit', 'wallet_balance'].includes(trigger)) fail('invalid_profit_taking_trigger');
+    const thresholdRaw = env.LAYA_PROFIT_THRESHOLD_USD;
+    if (thresholdRaw !== undefined && (!['15', '13.5'].includes(thresholdRaw) || trigger !== 'wallet_balance'))
+        fail('invalid_profit_taking_threshold');
+    const thresholdUsd = thresholdRaw === '13.5' ? 13.5 : 15;
+    const retainUsd = trigger === 'wallet_balance' ? (thresholdUsd === 13.5 ? 8.5 : 10) : 20;
     const lossEnabled = env.LAYA_PROFIT_LOSS_PROTECTION_ENABLED || 'false';
     if (!['true', 'false'].includes(lossEnabled) || lossEnabled === 'true' && trigger !== 'wallet_balance')
         fail('invalid_profit_taking_loss_protection');
@@ -34,12 +39,17 @@ export function loadProfitTakingConfig(env = process.env) {
     if (recipient !== null && (!ethers.utils.isAddress(recipient) || /^0x0{40}$/i.test(recipient)))
         fail('invalid_profit_taking_recipient');
     if (enabled === 'true' && !recipient) fail('profit_taking_recipient_required');
+    const lossProtection = lossEnabled === 'true'
+        ? (thresholdUsd === 13.5
+            ? { beforeTradeMinUsd: 13, afterLossMinUsd: 9, amountUsd: 5 }
+            : { beforeTradeMinUsd: 14, afterLossMinUsd: 10, amountUsd: 5 })
+        : null;
     return { enabled: enabled === 'true', recipient: recipient?.toLowerCase() ?? null,
-        asset: 'USDC', chainId: 137, chunkUsd: 5, retainUsd: trigger === 'wallet_balance' ? 10 : 20,
+        asset: 'USDC', chainId: 137, chunkUsd: 5, retainUsd,
         sourceToken: BRIDGE.sourceToken.toLowerCase(), destinationToken: BRIDGE.destinationToken.toLowerCase(),
         maxFeeUsd: .05, maxGasUsd: .15, maxSlippagePercent: 0, quoteAgeMs: 30000,
-        ...(trigger === 'wallet_balance' ? { trigger, thresholdUsd: 15 } : {}),
-        ...(lossEnabled === 'true' ? { lossProtection: { beforeTradeMinUsd: 14, afterLossMinUsd: 10, amountUsd: 5 } } : {}) };
+        ...(trigger === 'wallet_balance' ? { trigger, thresholdUsd } : {}),
+        ...(lossProtection ? { lossProtection } : {}) };
 }
 
 function policy(config) {

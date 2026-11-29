@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { Store, atomicJson } from '../../src/restart/store.js';
 import { loadEligibleConfig, eligibleConfigView } from '../../src/eligible-live/config.js';
-import { bindRuntimeContinuation } from '../../src/eligible-live/continuation.js';
+import { bindRuntimeContinuation, eligibleManifestPath } from '../../src/eligible-live/continuation.js';
 import { bindRiskPeriod, validateRiskPeriodRecord } from '../../src/eligible-live/period.js';
 import { eligibleHistory, eligibleReadiness } from '../../src/eligible-live/preflight.js';
 import { EligibleLiveProvider, ELIGIBLE_MODEL } from '../../src/eligible-live/provider.js';
@@ -575,4 +575,121 @@ test('binance lead-veto continuation rejects forged, reordered, or incomplete ch
             assert.throws(f.bind, /eligible_(continuation|period)_/);
         });
     }
+});
+
+test('post-lead-veto profitTakingMigration tightens wallet threshold to 13.5/8.5/5 and 13/9/5 loss protection', t => {
+    const f = continuationFixture(t);
+    const leadConfig = f.bind();
+    const { enabled: _enabled, ...prevControlPolicy } = leadConfig.profitTaking;
+    f.current.state.ai ||= { providers: { eligible: { pending: null } }, slots: {}, snapshots: [] };
+    f.current.state.continuousOperation = { enabledAt: 1500, runtimeId: leadConfig.runtimeId };
+    f.current.state.profitTakingControl = {
+        schema: 1,
+        policy: structuredClone(prevControlPolicy),
+        operation: null,
+        disabled: null,
+        lossProtection: {
+            schema: 1,
+            activatedAt: 7500,
+            completedCount: f.current.state.completed.length,
+            completedSha256: digest(f.current.state.completed),
+            consumed: [],
+        },
+        lastCheck: { at: 8500, eligible: false, reasons: ['profit_taking_wallet_cash'] },
+    };
+    f.current.state.profitTaking = {
+        schema: 1,
+        policy: {
+            recipient: prevControlPolicy.recipient,
+            asset: prevControlPolicy.asset,
+            chunkUsd: 5,
+            retainUsd: 10,
+            trigger: 'wallet_balance',
+            thresholdUsd: 15,
+            lossProtection: { beforeTradeMinUsd: 14, afterLossMinUsd: 10, amountUsd: 5 },
+        },
+        period: { baseline: f.periodId, startedAt: f.current.state.startedAt, initialCapital: f.current.state.liveFunding.initialCapital },
+        pending: null,
+        withdrawals: [],
+        totalTransferred: 0,
+        totalTokenDebited: 0,
+        withdrawalGasUsd: 0,
+        withdrawalFeesUsd: 0,
+        history: { count: f.current.state.completed.length, sha256: digest(f.current.state.completed) },
+    };
+    f.current.save();
+
+    const leadManifestFile = eligibleManifestPath(leadConfig);
+    atomicJson(leadManifestFile, {
+        id: f.periodId,
+        runtimeId: leadConfig.runtimeId,
+        policy: leadConfig.policy,
+        sources: leadConfig.sources,
+        profitTaking: leadConfig.profitTaking,
+        startedAt: f.current.state.startedAt,
+    });
+
+    const newProfitTaking = {
+        ...leadConfig.profitTaking,
+        retainUsd: 8.5,
+        thresholdUsd: 13.5,
+        lossProtection: { beforeTradeMinUsd: 13, afterLossMinUsd: 9, amountUsd: 5 },
+    };
+    const nextCfg = {
+        ...f.config,
+        sources: [['src/profit-13-5.js', hash('profit-13-5')]],
+        profitTaking: newProfitTaking,
+    };
+    nextCfg.runtimeId = identity(nextCfg);
+    const nextApproval = {
+        ...f.approval,
+        runtimeId: nextCfg.runtimeId,
+        profitTakingMigration: {
+            previousRuntimeId: leadConfig.runtimeId,
+            previousManifestSha256: hash(fs.readFileSync(leadManifestFile)),
+            previousContinuation: f.approval,
+            previousContinuationSha256: digest(f.approval),
+            previousProfitTaking: leadConfig.profitTaking,
+            currentProfitTakingSha256: digest(newProfitTaking),
+            approvedAt: 9500,
+        },
+        profitTakingStateMigration: {
+            approvedAt: 9500,
+            stateSha256: digest(f.current.state),
+        },
+    };
+    const approvalFile = path.join(f.dataDir, 'continuation.json');
+    const env = { ELIGIBLE_LIVE_CONTINUATION: approvalFile };
+    atomicJson(approvalFile, nextApproval);
+
+    const bound = bindRiskPeriod(bindRuntimeContinuation(nextCfg, env));
+    assert.equal(bound.id, f.periodId);
+    assert.equal(bound.runtimeId, nextCfg.runtimeId);
+    assert.equal(bound.profitTaking.thresholdUsd, 13.5);
+    assert.equal(bound.profitTaking.retainUsd, 8.5);
+    assert.deepEqual(bound.profitTaking.lossProtection, { beforeTradeMinUsd: 13, afterLossMinUsd: 9, amountUsd: 5 });
+    assert.deepEqual(continuationProfitTaking(bound), f.originalProfitTaking);
+    assert.deepEqual(validateRiskPeriodRecord(bound, f.risk), f.risk);
+
+    const migrated = prepareProfitTakingPolicyMigration(f.current.state, bound, 9600);
+    assert.equal(migrated.continuousOperation.runtimeId, bound.runtimeId);
+    assert.equal(migrated.profitTakingControl.policy.thresholdUsd, 13.5);
+    assert.equal(migrated.profitTakingControl.policy.retainUsd, 8.5);
+    assert.deepEqual(migrated.profitTakingControl.policy.lossProtection, { beforeTradeMinUsd: 13, afterLossMinUsd: 9, amountUsd: 5 });
+    assert.equal(migrated.profitTakingControl.lossProtection.activatedAt, 9600);
+    assert.equal(migrated.profitTaking.policy.thresholdUsd, 13.5);
+    assert.equal(migrated.profitTaking.policy.retainUsd, 8.5);
+    assert.equal(migrated.profitTakingPolicyHistory.at(-1).reason, 'user_wallet_balance_13_5_withdraw_5_retain_8_5_loss_pre13_after9');
+    f.current.state = migrated;
+    f.current.save();
+
+    // Runtime-only bump after profitTakingMigration works without adding depth
+    const maintCfg = { ...nextCfg, sources: [['src/maint-after-pt.js', hash('maint-after-pt')]] };
+    maintCfg.runtimeId = identity(maintCfg);
+    atomicJson(approvalFile, { ...nextApproval, runtimeId: maintCfg.runtimeId });
+    const maintBound = bindRiskPeriod(bindRuntimeContinuation(maintCfg, env));
+    assert.equal(maintBound.id, f.periodId);
+    assert.equal(maintBound.runtimeId, maintCfg.runtimeId);
+    assert.equal(maintBound.profitTaking.thresholdUsd, 13.5);
+    assert.deepEqual(validateRiskPeriodRecord(maintBound, f.risk), f.risk);
 });

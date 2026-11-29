@@ -208,6 +208,16 @@ function validateProfitTakingMigration(config, approval, depth) {
         && oldPolicy.retainUsd === 10 && oldPolicy.thresholdUsd === 15
         && isDeepStrictEqual(config.profitTaking, { ...oldPolicy,
             lossProtection: { beforeTradeMinUsd: 14, afterLossMinUsd: 10, amountUsd: 5 } });
+    const tighterWalletTransition = record(oldPolicy)
+        && oldPolicy.trigger === 'wallet_balance'
+        && oldPolicy.retainUsd === 10 && oldPolicy.thresholdUsd === 15
+        && (oldPolicy.lossProtection === undefined
+            ? isDeepStrictEqual(config.profitTaking, { ...oldPolicy, retainUsd: 8.5, thresholdUsd: 13.5 })
+                || isDeepStrictEqual(config.profitTaking, { ...oldPolicy, retainUsd: 8.5, thresholdUsd: 13.5,
+                    lossProtection: { beforeTradeMinUsd: 13, afterLossMinUsd: 9, amountUsd: 5 } })
+            : isDeepStrictEqual(oldPolicy.lossProtection, { beforeTradeMinUsd: 14, afterLossMinUsd: 10, amountUsd: 5 })
+                && isDeepStrictEqual(config.profitTaking, { ...oldPolicy, retainUsd: 8.5, thresholdUsd: 13.5,
+                    lossProtection: { beforeTradeMinUsd: 13, afterLossMinUsd: 9, amountUsd: 5 } }));
     const keys = ['previousRuntimeId', 'previousManifestSha256', 'previousContinuation',
         'previousContinuationSha256', 'previousProfitTaking', 'currentProfitTakingSha256', 'approvedAt'];
     if (!record(migration) || Object.keys(migration).length !== keys.length
@@ -219,17 +229,20 @@ function validateProfitTakingMigration(config, approval, depth) {
         || jsonHash(previous) !== migration.previousContinuationSha256
         || jsonHash(config.profitTaking) !== migration.currentProfitTakingSha256
         || !Number.isSafeInteger(migration.approvedAt) || migration.approvedAt < approval.ledgerStartedAt
+        || migration.approvedAt < (previous.profitTakingMigration?.approvedAt ?? approval.ledgerStartedAt)
+        || migration.approvedAt < (previous.entryBinanceLeadVeto?.approvedAt ?? approval.ledgerStartedAt)
         || !record(migration.previousProfitTaking) || migration.previousProfitTaking.enabled !== true
-        || migration.previousProfitTaking.chunkUsd !== 5 || !walletTransition && !lossTransition
+        || migration.previousProfitTaking.chunkUsd !== 5
+        || !walletTransition && !lossTransition && !tighterWalletTransition
         || typeof migration.previousProfitTaking.recipient !== 'string'
         || !/^0x[a-fA-F0-9]{40}$/.test(migration.previousProfitTaking.recipient)
         || /^0x0{40}$/i.test(migration.previousProfitTaking.recipient)) fail('profit_policy_mismatch');
     const { runtimeId: _runtimeId, profitTakingMigration: _migration,
         profitTakingStateMigration: _stateMigration, ...unchanged } = approval;
     const { runtimeId: _previousId, ...previousUnchanged } = previous;
-    // The second reviewed policy edge retains the first edge inside its full
+    // Later reviewed policy edges retain earlier edges inside their full
     // predecessor. Recursive validation still proves the original risk pin.
-    if (lossTransition) {
+    if (lossTransition || tighterWalletTransition) {
         delete previousUnchanged.profitTakingMigration;
         delete previousUnchanged.profitTakingStateMigration;
     }
@@ -381,7 +394,7 @@ function validateBaseSourceRepair(config, approval, depth, sourceRepairRuntimes)
         || manifest.runtimeId != null && manifest.runtimeId !== approval.originalRuntimeId
         || !validSources(manifest.sources)
         || (!Object.hasOwn(approval, 'sourceRepairMigration') && !isDeepStrictEqual(manifest.policy, config.policy))
-        || !isDeepStrictEqual(manifest.profitTaking, config.profitTaking)
+        || (!Object.hasOwn(approval, 'sourceRepairMigration') && !isDeepStrictEqual(manifest.profitTaking, config.profitTaking))
         || jsonHash({ policy: manifest.policy, sources: manifest.sources,
             profitTaking: manifest.profitTaking }).slice(0, 16) !== approval.originalRuntimeId)
         fail('manifest_mismatch');
@@ -394,7 +407,7 @@ function validateBaseSourceRepair(config, approval, depth, sourceRepairRuntimes)
         if (!record(migration) || Object.keys(migration).length !== migrationKeys.length
             || migrationKeys.some(key => !Object.hasOwn(migration, key)) || !record(previous)
             || !ID.test(migration.previousRuntimeId) || previous.runtimeId !== migration.previousRuntimeId
-            || !['base_period_source_repair', 'base_period_binance_lead_veto'].includes(previous.reason)
+            || !['base_period_source_repair', 'base_period_binance_lead_veto', 'base_period_profit_taking_policy'].includes(previous.reason)
             || !HASH.test(migration.previousManifestSha256) || !HASH.test(migration.previousContinuationSha256)
             || jsonHash(previous) !== migration.previousContinuationSha256
             || unchanged.some(key => previous[key] !== approval[key])
@@ -520,12 +533,131 @@ function validateBaseBinanceLeadVeto(config, approval, depth, sourceRepairRuntim
         riskRuntimeId: approval.originalRuntimeId, runtimeContinuation: deepFreeze(approval) });
 }
 
+function validBaseProfitTakingTransition(oldPolicy, newPolicy) {
+    if (!record(oldPolicy) || oldPolicy.enabled !== true || oldPolicy.chunkUsd !== 5
+        || typeof oldPolicy.recipient !== 'string'
+        || !/^0x[a-fA-F0-9]{40}$/.test(oldPolicy.recipient) || /^0x0{40}$/i.test(oldPolicy.recipient))
+        return false;
+    if (!Object.hasOwn(oldPolicy, 'lossProtection') && oldPolicy.retainUsd === 20
+        && ['realized_profit', undefined].includes(oldPolicy.trigger)) {
+        return isDeepStrictEqual(newPolicy, { ...oldPolicy, retainUsd: 10, trigger: 'wallet_balance', thresholdUsd: 15 })
+            || isDeepStrictEqual(newPolicy, { ...oldPolicy, retainUsd: 10, trigger: 'wallet_balance', thresholdUsd: 15,
+                lossProtection: { beforeTradeMinUsd: 14, afterLossMinUsd: 10, amountUsd: 5 } })
+            || isDeepStrictEqual(newPolicy, { ...oldPolicy, retainUsd: 8.5, trigger: 'wallet_balance', thresholdUsd: 13.5 })
+            || isDeepStrictEqual(newPolicy, { ...oldPolicy, retainUsd: 8.5, trigger: 'wallet_balance', thresholdUsd: 13.5,
+                lossProtection: { beforeTradeMinUsd: 13, afterLossMinUsd: 9, amountUsd: 5 } });
+    }
+    if (oldPolicy.trigger === 'wallet_balance' && oldPolicy.retainUsd === 10 && oldPolicy.thresholdUsd === 15) {
+        if (oldPolicy.lossProtection === undefined) {
+            return isDeepStrictEqual(newPolicy, { ...oldPolicy, retainUsd: 8.5, thresholdUsd: 13.5 })
+                || isDeepStrictEqual(newPolicy, { ...oldPolicy, retainUsd: 8.5, thresholdUsd: 13.5,
+                    lossProtection: { beforeTradeMinUsd: 13, afterLossMinUsd: 9, amountUsd: 5 } });
+        }
+        return isDeepStrictEqual(oldPolicy.lossProtection, { beforeTradeMinUsd: 14, afterLossMinUsd: 10, amountUsd: 5 })
+            && isDeepStrictEqual(newPolicy, { ...oldPolicy, retainUsd: 8.5, thresholdUsd: 13.5,
+                lossProtection: { beforeTradeMinUsd: 13, afterLossMinUsd: 9, amountUsd: 5 } });
+    }
+    return false;
+}
+
+function validateBaseProfitTakingPolicy(config, approval, depth, sourceRepairRuntimes) {
+    const keys = ['schema', 'runtimeId', 'originalRuntimeId', 'periodId', 'reason',
+        'originalManifestSha256', 'fundingSha256', 'ledgerStartedAt', 'wallet', 'dataDir',
+        'stateSha256', 'approvedAt', 'profitTakingChange'];
+    if (Object.hasOwn(approval, 'profitTakingMigration')) keys.push('profitTakingMigration');
+    if (Object.keys(approval).length !== keys.length || keys.some(key => !Object.hasOwn(approval, key))
+        || approval.schema !== 1 || !ID.test(approval.runtimeId) || !ID.test(approval.originalRuntimeId)
+        || approval.periodId !== approval.originalRuntimeId || approval.runtimeId === approval.originalRuntimeId
+        || approval.runtimeId !== config.runtimeId || config.riskPeriod || config.runtimeContinuation
+        || !HASH.test(approval.originalManifestSha256) || !HASH.test(approval.fundingSha256)
+        || !HASH.test(approval.stateSha256) || !Number.isSafeInteger(approval.ledgerStartedAt)
+        || approval.ledgerStartedAt < 0 || !Number.isSafeInteger(approval.approvedAt)
+        || approval.approvedAt < approval.ledgerStartedAt
+        || !/^0x[a-f0-9]{40}$/.test(approval.wallet) || /^0x0{40}$/.test(approval.wallet)
+        || approval.wallet !== config.settings.wallet?.toLowerCase()
+        || !path.isAbsolute(config.settings.dataDir) || !validSources(config.sources)
+        || !record(approval.profitTakingChange) || Object.keys(approval.profitTakingChange).length !== 2
+        || !HASH.test(approval.profitTakingChange.previousProfitTakingSha256 || '')
+        || approval.profitTakingChange.currentProfitTakingSha256 !== jsonHash(config.profitTaking)
+        || jsonHash({ policy: config.policy, sources: config.sources,
+            profitTaking: config.profitTaking }).slice(0, 16) !== config.runtimeId) fail('approval_mismatch');
+    if (sourceRepairRuntimes.has(config.runtimeId)) fail('source_repair_cycle');
+    const visited = new Set(sourceRepairRuntimes).add(config.runtimeId);
+    const dataDir = fs.realpathSync(config.settings.dataDir);
+    if (dataDir !== approval.dataDir) fail('unsafe_path');
+    const riskRoot = path.join(dataDir, 'eligible-risk-periods');
+    try { if (!fs.lstatSync(riskRoot).isDirectory()) fail('unsafe_path'); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    for (const runtime of [approval.originalRuntimeId, config.runtimeId]) {
+        try { fs.lstatSync(path.join(riskRoot, runtime)); fail('base_period_conflict'); }
+        catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }
+    const bytes = readArtifact(dataDir, approval.periodId, 'eligible-runtime', 'manifest.json');
+    if (digest(bytes) !== approval.originalManifestSha256) fail('manifest_changed');
+    const manifest = parse(bytes);
+    if (manifest.id !== approval.periodId || manifest.startedAt !== approval.ledgerStartedAt
+        || manifest.runtimeId != null && manifest.runtimeId !== approval.originalRuntimeId
+        || !validSources(manifest.sources)
+        || jsonHash({ policy: manifest.policy, sources: manifest.sources,
+            profitTaking: manifest.profitTaking }).slice(0, 16) !== approval.originalRuntimeId)
+        fail('manifest_mismatch');
+    if (Object.hasOwn(approval, 'profitTakingMigration')) {
+        const migration = approval.profitTakingMigration, previous = migration?.previousContinuation;
+        const migrationKeys = ['previousRuntimeId', 'previousManifestSha256',
+            'previousContinuation', 'previousContinuationSha256'];
+        const unchanged = ['schema', 'originalRuntimeId', 'periodId', 'originalManifestSha256',
+            'fundingSha256', 'ledgerStartedAt', 'wallet', 'dataDir'];
+        if (!record(migration) || Object.keys(migration).length !== migrationKeys.length
+            || migrationKeys.some(key => !Object.hasOwn(migration, key)) || !record(previous)
+            || !ID.test(migration.previousRuntimeId) || migration.previousRuntimeId === config.runtimeId
+            || previous.runtimeId !== migration.previousRuntimeId
+            || !['base_period_source_repair', 'base_period_binance_lead_veto'].includes(previous.reason)
+            || !HASH.test(migration.previousManifestSha256) || !HASH.test(migration.previousContinuationSha256)
+            || jsonHash(previous) !== migration.previousContinuationSha256
+            || unchanged.some(key => previous[key] !== approval[key])
+            || !Number.isSafeInteger(previous.approvedAt) || previous.approvedAt > approval.approvedAt)
+            fail('profit_policy_predecessor_mismatch');
+        if (visited.has(previous.runtimeId)) fail('source_repair_cycle');
+        const previousBytes = readArtifact(dataDir, approval.periodId, 'eligible-runtime',
+            'revisions', previous.runtimeId, 'manifest.json');
+        if (digest(previousBytes) !== migration.previousManifestSha256) fail('profit_policy_predecessor_changed');
+        const previousManifest = parse(previousBytes);
+        if (previousManifest.id !== approval.periodId || previousManifest.runtimeId !== previous.runtimeId
+            || previousManifest.startedAt !== approval.ledgerStartedAt || !validSources(previousManifest.sources)
+            || !isDeepStrictEqual(previousManifest.policy, config.policy)
+            || approval.profitTakingChange.previousProfitTakingSha256 !== jsonHash(previousManifest.profitTaking)
+            || !validBaseProfitTakingTransition(previousManifest.profitTaking, config.profitTaking)
+            || jsonHash({ policy: previousManifest.policy, sources: previousManifest.sources,
+                profitTaking: previousManifest.profitTaking }).slice(0, 16) !== previous.runtimeId)
+            fail('profit_policy_predecessor_mismatch');
+        validateContinuation({ ...config, runtimeId: previous.runtimeId,
+            policy: previousManifest.policy, sources: previousManifest.sources,
+            profitTaking: previousManifest.profitTaking }, previous, depth + 1, visited);
+    } else {
+        if (!isDeepStrictEqual(manifest.policy, config.policy)
+            || approval.profitTakingChange.previousProfitTakingSha256 !== jsonHash(manifest.profitTaking)
+            || !validBaseProfitTakingTransition(manifest.profitTaking, config.profitTaking))
+            fail('manifest_mismatch');
+    }
+    const ledger = parse(readArtifact(dataDir, approval.periodId, 'pilot', 'late-entry.json'));
+    if (ledger.baseline !== approval.periodId || ledger.mode !== 'pilot' || ledger.strategy !== 'late-entry'
+        || ledger.decisionProvider !== 'eligible' || ledger.startedAt !== approval.ledgerStartedAt
+        || !record(ledger.liveFunding) || jsonHash(ledger.liveFunding) !== approval.fundingSha256)
+        fail('ledger_mismatch');
+    const settings = { ...config.settings, fingerprint: approval.periodId };
+    return registerBaseSourceRepair({ ...config, id: approval.periodId, settings,
+        ai: { ...config.ai, id: approval.periodId, control: settings },
+        riskRuntimeId: approval.originalRuntimeId, runtimeContinuation: deepFreeze(approval) });
+}
+
 function validateContinuation(config, approval, depth = 0, sourceRepairRuntimes = new Set()) {
     if (depth > 8) fail('approval_depth');
     if (approval.reason === 'base_period_source_repair')
         return validateBaseSourceRepair(config, approval, depth, sourceRepairRuntimes);
     if (approval.reason === 'base_period_binance_lead_veto')
         return validateBaseBinanceLeadVeto(config, approval, depth, sourceRepairRuntimes);
+    if (approval.reason === 'base_period_profit_taking_policy')
+        return validateBaseProfitTakingPolicy(config, approval, depth, sourceRepairRuntimes);
     if (approval.schema !== 1 || !ID.test(approval.runtimeId) || !ID.test(approval.originalRuntimeId)
         || !ID.test(approval.periodId) || approval.runtimeId === approval.originalRuntimeId
         || approval.runtimeId !== config.runtimeId
@@ -543,7 +675,11 @@ function validateContinuation(config, approval, depth = 0, sourceRepairRuntimes 
         fail('cost_cap_adjustment_predecessor_mismatch');
     if (approval.reason !== 'user_entry_binance_lead_veto' && Object.hasOwn(approval, 'entryBinanceLeadVeto'))
         fail('binance_lead_veto_predecessor_mismatch');
-    const originalProfitTaking = approval.reason === 'user_entry_binance_lead_veto'
+    const profitEdgeAfterLeadVeto = approval.reason === 'user_entry_binance_lead_veto'
+        && approval.profitTakingMigration?.previousContinuation?.reason === 'user_entry_binance_lead_veto';
+    const originalProfitTaking = profitEdgeAfterLeadVeto
+        ? validateProfitTakingMigration(config, approval, depth)
+        : approval.reason === 'user_entry_binance_lead_veto'
         ? validateEntryBinanceLeadVeto(config, approval, depth)
         : approval.reason === 'user_entry_cost_cap_adjustment'
         ? validateEntryCostCapAdjustment(config, approval, depth)

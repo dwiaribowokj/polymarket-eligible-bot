@@ -16,6 +16,8 @@ const accountingPolicy = policy => ({ recipient: policy.recipient, asset: policy
 export function prepareProfitTakingPolicyMigration(state, config, now = Date.now()) {
     const migration = verifiedProfitTakingMigration(config);
     const lossProtection = config.profitTaking.lossProtection !== undefined;
+    const tighterWallet = migration.previousProfitTaking.thresholdUsd === 15
+        && config.profitTaking.thresholdUsd === 13.5 && config.profitTaking.retainUsd === 8.5;
     const pin = config.runtimeContinuation.profitTakingStateMigration;
     if (!pin || !/^[a-f0-9]{64}$/.test(pin.stateSha256 || '')
         || pin.approvedAt !== migration.approvedAt || !Number.isSafeInteger(now)
@@ -24,7 +26,9 @@ export function prepareProfitTakingPolicyMigration(state, config, now = Date.now
         || state.mode !== 'pilot' || state.strategy !== 'late-entry' || state.decisionProvider !== 'eligible'
         || state.position || state.profitTaking?.pending || state.profitTakingControl?.operation
         || state.profitTakingControl?.disabled || state.profitTakingControl?.schema !== 1
-        || lossProtection && state.profitTakingControl.lossProtection !== undefined
+        || lossProtection && !tighterWallet && state.profitTakingControl.lossProtection !== undefined
+        || tighterWallet && migration.previousProfitTaking.lossProtection !== undefined
+            && state.profitTakingControl.lossProtection === undefined
         || !isDeepStrictEqual(state.profitTakingControl.policy, controlPolicy(migration.previousProfitTaking))
         || state.continuousOperation?.runtimeId !== migration.previousRuntimeId
         || !Array.isArray(state.completed) || state.completed.some(row => row.uncertain || row.pendingTrades)
@@ -35,8 +39,10 @@ export function prepareProfitTakingPolicyMigration(state, config, now = Date.now
     if (ledger && !isDeepStrictEqual(ledger.policy, accountingPolicy(migration.previousProfitTaking))) fail();
     const next = structuredClone(state), history = next.profitTakingPolicyHistory ||= [];
     if (history.some(row => row.runtimeId === config.runtimeId)) fail();
-    history.push({ at: now, approvedAt: migration.approvedAt, reason: lossProtection
-        ? 'user_loss_protection_pre14_after10_withdraw5' : 'user_wallet_balance_15_withdraw_5_retain_10',
+    history.push({ at: now, approvedAt: migration.approvedAt, reason: tighterWallet
+        ? (lossProtection ? 'user_wallet_balance_13_5_withdraw_5_retain_8_5_loss_pre13_after9'
+            : 'user_wallet_balance_13_5_withdraw_5_retain_8_5')
+        : lossProtection ? 'user_loss_protection_pre14_after10_withdraw5' : 'user_wallet_balance_15_withdraw_5_retain_10',
         runtimeId: config.runtimeId, previousRuntimeId: migration.previousRuntimeId,
         previousManifestSha256: migration.previousManifestSha256, stateSha256: pin.stateSha256,
         completedSha256: digest(state.completed),
@@ -44,8 +50,13 @@ export function prepareProfitTakingPolicyMigration(state, config, now = Date.now
         policy: controlPolicy(config.profitTaking), previousLastCheck: state.profitTakingControl.lastCheck || null });
     next.profitTakingControl.policy = controlPolicy(config.profitTaking);
     delete next.profitTakingControl.lastCheck;
-    if (lossProtection) next.profitTakingControl.lossProtection = { schema: 1, activatedAt: now,
-        completedCount: state.completed.length, completedSha256: digest(state.completed), consumed: [] };
+    if (lossProtection) {
+        const existingLoss = state.profitTakingControl.lossProtection;
+        if (!existingLoss || existingLoss.consumed.length === 0) {
+            next.profitTakingControl.lossProtection = { schema: 1, activatedAt: now,
+                completedCount: state.completed.length, completedSha256: digest(state.completed), consumed: [] };
+        }
+    }
     if (next.profitTaking) next.profitTaking.policy = accountingPolicy(config.profitTaking);
     next.continuousOperationHistory ||= [];
     next.continuousOperationHistory.push({ ...state.continuousOperation, migratedAt: now,

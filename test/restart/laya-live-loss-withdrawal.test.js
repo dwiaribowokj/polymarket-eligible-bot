@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { profitTakingBudget, reserveProfitWithdrawal, applyProfitWithdrawalSource,
     applyProfitWithdrawalDestination, profitTakingLedger } from '../../src/laya-live/profit-accounting.js';
 import { lossWithdrawalCandidate, claimLossWithdrawal } from '../../src/laya-live/loss-withdrawal.js';
+import { loadProfitTakingConfig } from '../../src/laya-live/profit-taking.js';
 
 const hash = digit => '0x' + digit.repeat(64);
 const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -156,4 +157,78 @@ test('activation prefix and consumed-loss history are immutable and normal polic
         assert.throws(() => profitTakingBudget(state, { ...policy, lossProtection: value }, request), /invalid_profit_taking_policy/);
     state.profitTakingControl.lossProtection.completedSha256 = '0'.repeat(64);
     assert.throws(() => profitTakingBudget(state, policy, request), /invalid_loss_protection_state/);
+});
+
+test('tighter 13.5/8.5/5 wallet balance policy and 13/9/5 loss protection validate boundaries and reject mismatches', () => {
+    const tightConfig = loadProfitTakingConfig({
+        LAYA_PROFIT_TAKING_ENABLED: 'true',
+        LAYA_PROFIT_TRIGGER: 'wallet_balance',
+        LAYA_PROFIT_THRESHOLD_USD: '13.5',
+        LAYA_PROFIT_LOSS_PROTECTION_ENABLED: 'true',
+        LAYA_PROFIT_RECIPIENT: recipient,
+    });
+    assert.equal(tightConfig.thresholdUsd, 13.5);
+    assert.equal(tightConfig.retainUsd, 8.5);
+    assert.equal(tightConfig.chunkUsd, 5);
+    assert.deepEqual(tightConfig.lossProtection, { beforeTradeMinUsd: 13, afterLossMinUsd: 9, amountUsd: 5 });
+
+    const tightNoLoss = loadProfitTakingConfig({
+        LAYA_PROFIT_TAKING_ENABLED: 'true',
+        LAYA_PROFIT_TRIGGER: 'wallet_balance',
+        LAYA_PROFIT_THRESHOLD_USD: '13.5',
+        LAYA_PROFIT_RECIPIENT: recipient,
+    });
+    assert.equal(tightNoLoss.thresholdUsd, 13.5);
+    assert.equal(tightNoLoss.retainUsd, 8.5);
+    assert.equal(tightNoLoss.lossProtection, undefined);
+
+    assert.throws(() => loadProfitTakingConfig({
+        LAYA_PROFIT_TAKING_ENABLED: 'true', LAYA_PROFIT_TRIGGER: 'wallet_balance',
+        LAYA_PROFIT_THRESHOLD_USD: '14', LAYA_PROFIT_RECIPIENT: recipient,
+    }), /invalid_profit_taking_threshold/);
+    assert.throws(() => loadProfitTakingConfig({
+        LAYA_PROFIT_TAKING_ENABLED: 'true', LAYA_PROFIT_TRIGGER: 'realized_profit',
+        LAYA_PROFIT_THRESHOLD_USD: '13.5', LAYA_PROFIT_RECIPIENT: recipient,
+    }), /invalid_profit_taking_threshold/);
+
+    const tightPolicy = { recipient, asset: 'USDC', chunkUsd: 5, retainUsd: 8.5, trigger: 'wallet_balance',
+        thresholdUsd: 13.5, lossProtection: { beforeTradeMinUsd: 13, afterLossMinUsd: 9, amountUsd: 5 } };
+    const tightFixture = ({ beforeBalance = 13, afterBalance = 9.5 } = {}) => {
+        const s = fixture({ beforeBalance, afterBalance });
+        s.profitTakingControl.policy = tightPolicy;
+        return s;
+    };
+
+    // Normal 13.5 threshold takes precedence and leaves >= 8.5
+    const normalState = tightFixture({ beforeBalance: 16, afterBalance: 13.5 });
+    const normalBudget = profitTakingBudget(normalState, tightPolicy, { ...request, walletBalance: 13.5 });
+    assert.equal(normalBudget.eligible, true);
+    assert.equal(normalBudget.withdrawalTrigger, 'wallet_balance');
+    assert.equal(normalBudget.workingCapitalAfter, 8.5);
+    assert.equal(profitTakingBudget(tightFixture({ beforeBalance: 12, afterBalance: 13.499999 }),
+        { ...tightPolicy, lossProtection: undefined }, { ...request, walletBalance: 13.499999 }).eligible, false);
+
+    // Loss protection boundaries: inclusive 13 before trade, exclusive 9 after loss
+    for (const [beforeBalance, afterBalance, eligible] of [
+        [13, 9.000001, true],
+        [12.999999, 10, false],
+        [13, 9, false],
+        [13, 8.999999, false],
+        [13.4, 9.5, true],
+    ]) {
+        const s = tightFixture({ beforeBalance, afterBalance });
+        const b = profitTakingBudget(s, tightPolicy, { ...request, walletBalance: afterBalance });
+        assert.equal(b.eligible, eligible, `${beforeBalance}->${afterBalance}`);
+        if (eligible) assert.equal(b.withdrawalTrigger, 'loss_protection');
+    }
+
+    // Reject mismatched retain/threshold/lossProtection combinations
+    for (const bad of [
+        { ...tightPolicy, retainUsd: 10 },
+        { ...tightPolicy, thresholdUsd: 15 },
+        { ...tightPolicy, lossProtection: { beforeTradeMinUsd: 14, afterLossMinUsd: 10, amountUsd: 5 } },
+        { ...policy, lossProtection: { beforeTradeMinUsd: 13, afterLossMinUsd: 9, amountUsd: 5 } },
+    ]) {
+        assert.throws(() => profitTakingBudget(tightFixture(), bad, { ...request, walletBalance: 10 }), /invalid_profit_taking_policy/);
+    }
 });

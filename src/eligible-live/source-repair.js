@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { externalActivityCandidate } from '../laya-live/external-activity.js';
+import { profitTakingLedger } from '../laya-live/profit-accounting.js';
 import { ELIGIBLE_BINANCE_LEAD_VETO } from './binance-lead.js';
 
 const verified = new WeakMap();
@@ -20,7 +21,7 @@ export function verifiedBaseSourceRepair(config) {
         && config.settings.fingerprint === approval.periodId ? approval : null;
 }
 
-const migrationOf = item => item?.sourceRepairMigration || item?.entryBinanceLeadVeto || null;
+const migrationOf = item => item?.sourceRepairMigration || item?.entryBinanceLeadVeto || item?.profitTakingMigration || null;
 const predecessorOf = item => migrationOf(item)?.previousContinuation || null;
 
 function verifyPredecessorLineage(state, approval, firstPrevious = migrationOf(approval)?.previousContinuation) {
@@ -128,5 +129,68 @@ export function prepareBaseBinanceLeadVeto(state, config, now = Date.now(), { wa
     };
     next.strategyEpochs = [...epochs, epoch];
     next.currentStrategyEpochId = epoch.id;
+    return next;
+}
+
+const controlPolicy = ({ enabled: _enabled, ...policy }) => policy;
+const accountingPolicy = policy => ({ recipient: policy.recipient, asset: policy.asset,
+    chunkUsd: policy.chunkUsd, retainUsd: policy.retainUsd,
+    ...(policy.trigger === 'wallet_balance' ? { trigger: policy.trigger, thresholdUsd: policy.thresholdUsd } : {}),
+    ...(policy.lossProtection ? { lossProtection: structuredClone(policy.lossProtection) } : {}) });
+
+export function prepareBaseProfitTakingPolicy(state, config, now = Date.now()) {
+    const approval = verifiedBaseSourceRepair(config), operation = state?.continuousOperation;
+    const previousRuntimeId = approval?.profitTakingMigration?.previousRuntimeId || approval?.originalRuntimeId;
+    const previousManifestSha256 = approval?.profitTakingMigration?.previousManifestSha256 || approval?.originalManifestSha256;
+    if (!approval || approval.reason !== 'base_period_profit_taking_policy'
+        || digest(state) !== approval.stateSha256 || !Number.isSafeInteger(now)
+        || now < approval.approvedAt || config.settings.continuousTrading !== true
+        || state.baseline !== config.id || state.startedAt !== approval.ledgerStartedAt
+        || state.mode !== 'pilot' || state.strategy !== 'late-entry' || state.decisionProvider !== 'eligible'
+        || state.position !== null || state.stopped != null || state.liveRiskStop != null || state.frozenAt != null
+        || state.entryHolds != null && (!record(state.entryHolds) || Object.keys(state.entryHolds).length > 0)
+        || state.reconciliationFaults != null && (!record(state.reconciliationFaults) || Object.keys(state.reconciliationFaults).length > 0)
+        || state.profitTaking?.pending != null || state.profitTakingControl?.operation != null
+        || state.profitTakingControl?.disabled || state.profitTakingControl?.schema !== 1
+        || digest({ enabled: true, ...state.profitTakingControl.policy }) !== approval.profitTakingChange.previousProfitTakingSha256
+        || !Array.isArray(state.completed) || state.completed.some(row => !record(row) || row.uncertain || row.pendingTrades)
+        || !record(state.ai?.providers) || Object.values(state.ai.providers).some(provider => !provider || provider.pending || provider.disabled)
+        || operation?.runtimeId !== previousRuntimeId || !Number.isSafeInteger(operation.enabledAt)
+        || operation.enabledAt < state.startedAt || operation.enabledAt > approval.approvedAt
+        || state.profitTakingPolicyHistory != null && !Array.isArray(state.profitTakingPolicyHistory)
+        || state.continuousOperationHistory != null && !Array.isArray(state.continuousOperationHistory)
+        || state.continuousOperationHistory?.some(row => !row || row.nextRuntimeId === config.runtimeId)) fail();
+    verifyPredecessorLineage(state, approval, approval.profitTakingMigration?.previousContinuation);
+    const ledger = profitTakingLedger(state);
+    if (ledger && !isDeepStrictEqual(ledger.policy, accountingPolicy(state.profitTakingControl.policy))) fail();
+    const next = structuredClone(state), history = next.profitTakingPolicyHistory ||= [];
+    if (history.some(row => row.runtimeId === config.runtimeId)) fail();
+    const lossProtection = config.profitTaking.lossProtection !== undefined;
+    const tighterWallet = config.profitTaking.thresholdUsd === 13.5 && config.profitTaking.retainUsd === 8.5;
+    history.push({ at: now, approvedAt: approval.approvedAt,
+        reason: tighterWallet
+            ? (lossProtection ? 'user_wallet_balance_13_5_withdraw_5_retain_8_5_loss_pre13_after9'
+                : 'user_wallet_balance_13_5_withdraw_5_retain_8_5')
+            : (lossProtection ? 'user_loss_protection_pre14_after10_withdraw5' : 'user_wallet_balance_15_withdraw_5_retain_10'),
+        runtimeId: config.runtimeId, previousRuntimeId, previousManifestSha256,
+        stateSha256: approval.stateSha256, completedSha256: digest(state.completed),
+        previousPolicy: structuredClone(state.profitTakingControl.policy),
+        policy: controlPolicy(config.profitTaking), previousLastCheck: state.profitTakingControl.lastCheck || null });
+    next.profitTakingControl.policy = controlPolicy(config.profitTaking);
+    delete next.profitTakingControl.lastCheck;
+    if (lossProtection) {
+        const existingLoss = state.profitTakingControl.lossProtection;
+        if (!existingLoss || existingLoss.consumed.length === 0) {
+            next.profitTakingControl.lossProtection = { schema: 1, activatedAt: now,
+                completedCount: state.completed.length, completedSha256: digest(state.completed), consumed: [] };
+        }
+    }
+    if (next.profitTaking) next.profitTaking.policy = accountingPolicy(config.profitTaking);
+    next.continuousOperationHistory = [...(state.continuousOperationHistory || []),
+        { ...operation, migratedAt: now, nextRuntimeId: config.runtimeId,
+            reasonVerified: 'base_period_profit_taking_policy', beforeSha256: approval.stateSha256,
+            previousManifestSha256 }];
+    next.continuousOperation.runtimeId = config.runtimeId;
+    profitTakingLedger(next);
     return next;
 }

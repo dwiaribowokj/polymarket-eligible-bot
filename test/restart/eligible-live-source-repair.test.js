@@ -9,7 +9,7 @@ import { newPosition } from '../../src/restart/strategy.js';
 import { loadEligibleConfig } from '../../src/eligible-live/config.js';
 import { bindRuntimeContinuation, eligibleManifestPath } from '../../src/eligible-live/continuation.js';
 import { bindRiskPeriod, readRiskPeriodHistory } from '../../src/eligible-live/period.js';
-import { prepareBaseSourceRepair, prepareBaseBinanceLeadVeto, verifiedBaseSourceRepair } from '../../src/eligible-live/source-repair.js';
+import { prepareBaseSourceRepair, prepareBaseBinanceLeadVeto, prepareBaseProfitTakingPolicy, verifiedBaseSourceRepair } from '../../src/eligible-live/source-repair.js';
 import { ELIGIBLE_BINANCE_LEAD_VETO } from '../../src/eligible-live/binance-lead.js';
 import { initializeContinuousState } from '../../src/eligible-live/continuous-recovery.js';
 import { initializeEligibleStrategyEpoch } from '../../src/eligible-live/strategy-epochs.js';
@@ -793,4 +793,158 @@ test('post-lead-veto base_period_source_repair rejects altered policy, lineage r
         f.saveRepairApproval();
         assert.throws(f.bindRepair, /eligible_continuation_manifest_mismatch/);
     });
+});
+
+test('base_period_profit_taking_policy migrates to 13.5/8.5/5 after lead veto and chains with source repair', t => {
+    const f = postLeadVetoRepairFixture(t);
+    const { enabled: _enabled, ...prevControlPolicy } = f.repairConfig.profitTaking;
+    f.state.profitTakingControl = {
+        schema: 1,
+        policy: structuredClone(prevControlPolicy),
+        operation: null,
+        disabled: null,
+        lossProtection: {
+            schema: 1,
+            activatedAt: 1500,
+            completedCount: 1,
+            completedSha256: jsonHash(f.state.completed),
+            consumed: [],
+        },
+        lastCheck: { at: 2550, eligible: false, reasons: ['profit_taking_wallet_cash'] },
+    };
+    f.state.profitTaking = {
+        schema: 1,
+        policy: {
+            recipient: prevControlPolicy.recipient,
+            asset: prevControlPolicy.asset,
+            chunkUsd: 5,
+            retainUsd: 10,
+            trigger: 'wallet_balance',
+            thresholdUsd: 15,
+            lossProtection: { beforeTradeMinUsd: 14, afterLossMinUsd: 10, amountUsd: 5 },
+        },
+        period: { baseline: f.periodId, startedAt: f.state.startedAt, initialCapital: 0 },
+        pending: null,
+        withdrawals: [],
+        totalTransferred: 0,
+        totalTokenDebited: 0,
+        withdrawalGasUsd: 0,
+        withdrawalFeesUsd: 0,
+        history: { count: f.state.completed.length, sha256: jsonHash(f.state.completed) },
+    };
+    f.repinRepair();
+    const repairBound = f.bindRepair();
+    const afterRepair = prepareBaseSourceRepair(f.state, repairBound, 2800);
+    Object.assign(f.state, afterRepair);
+    f.store.save();
+    const repairManifestFile = eligibleManifestPath(repairBound);
+    atomicJson(repairManifestFile, {
+        id: f.periodId,
+        runtimeId: repairBound.runtimeId,
+        policy: repairBound.policy,
+        sources: repairBound.sources,
+        profitTaking: repairBound.profitTaking,
+        startedAt: f.state.startedAt,
+    });
+
+    const newProfitTaking = {
+        ...repairBound.profitTaking,
+        retainUsd: 8.5,
+        thresholdUsd: 13.5,
+        lossProtection: { beforeTradeMinUsd: 13, afterLossMinUsd: 9, amountUsd: 5 },
+    };
+    const ptCfg = { ...repairBound, profitTaking: newProfitTaking };
+    delete ptCfg.runtimeContinuation;
+    delete ptCfg.riskRuntimeId;
+    ptCfg.runtimeId = identity(ptCfg);
+    const ptApproval = {
+        schema: 1,
+        runtimeId: ptCfg.runtimeId,
+        originalRuntimeId: f.periodId,
+        periodId: f.periodId,
+        reason: 'base_period_profit_taking_policy',
+        originalManifestSha256: digest(fs.readFileSync(f.manifestFile)),
+        fundingSha256: jsonHash(f.state.liveFunding),
+        ledgerStartedAt: f.state.startedAt,
+        wallet,
+        dataDir: f.dataDir,
+        stateSha256: jsonHash(f.state),
+        approvedAt: 2900,
+        profitTakingChange: {
+            previousProfitTakingSha256: jsonHash(repairBound.profitTaking),
+            currentProfitTakingSha256: jsonHash(newProfitTaking),
+        },
+        profitTakingMigration: {
+            previousRuntimeId: repairBound.runtimeId,
+            previousManifestSha256: digest(fs.readFileSync(repairManifestFile)),
+            previousContinuation: f.repairApproval,
+            previousContinuationSha256: jsonHash(f.repairApproval),
+        },
+    };
+    atomicJson(f.approvalFile, ptApproval);
+    const ptBound = bindRiskPeriod(bindRuntimeContinuation(ptCfg, f.env));
+    assert.equal(ptBound.id, f.periodId);
+    assert.equal(ptBound.runtimeId, ptCfg.runtimeId);
+    assert.equal(ptBound.profitTaking.thresholdUsd, 13.5);
+    assert.equal(ptBound.profitTaking.retainUsd, 8.5);
+    assert.deepEqual(ptBound.profitTaking.lossProtection, { beforeTradeMinUsd: 13, afterLossMinUsd: 9, amountUsd: 5 });
+
+    const beforePt = structuredClone(f.state);
+    const afterPt = prepareBaseProfitTakingPolicy(f.state, ptBound, 3000);
+    assert.deepEqual(f.state, beforePt);
+    assert.equal(afterPt.continuousOperation.runtimeId, ptBound.runtimeId);
+    assert.equal(afterPt.continuousOperationHistory.at(-1).reasonVerified, 'base_period_profit_taking_policy');
+    assert.equal(afterPt.profitTakingControl.policy.thresholdUsd, 13.5);
+    assert.equal(afterPt.profitTakingControl.policy.retainUsd, 8.5);
+    assert.deepEqual(afterPt.profitTakingControl.policy.lossProtection, { beforeTradeMinUsd: 13, afterLossMinUsd: 9, amountUsd: 5 });
+    assert.equal(afterPt.profitTakingControl.lastCheck, undefined);
+    assert.equal(afterPt.profitTakingControl.lossProtection.activatedAt, 3000);
+    assert.equal(afterPt.profitTaking.policy.thresholdUsd, 13.5);
+    assert.equal(afterPt.profitTaking.policy.retainUsd, 8.5);
+    assert.equal(afterPt.profitTakingPolicyHistory.at(-1).reason, 'user_wallet_balance_13_5_withdraw_5_retain_8_5_loss_pre13_after9');
+    assert.equal(afterPt.currentStrategyEpochId, beforePt.currentStrategyEpochId);
+    assert.deepEqual(afterPt.strategyEpochs, beforePt.strategyEpochs);
+
+    // Subsequent base_period_source_repair chains cleanly after base_period_profit_taking_policy
+    Object.assign(f.state, afterPt);
+    f.store.save();
+    const ptManifestFile = eligibleManifestPath(ptBound);
+    atomicJson(ptManifestFile, {
+        id: f.periodId,
+        runtimeId: ptBound.runtimeId,
+        policy: ptBound.policy,
+        sources: ptBound.sources,
+        profitTaking: ptBound.profitTaking,
+        startedAt: f.state.startedAt,
+    });
+    const nextCfg = { ...ptBound, sources: [['src/post-pt.js', digest('post-pt')]] };
+    delete nextCfg.runtimeContinuation;
+    delete nextCfg.riskRuntimeId;
+    nextCfg.runtimeId = identity(nextCfg);
+    const nextApproval = {
+        schema: 1,
+        runtimeId: nextCfg.runtimeId,
+        originalRuntimeId: f.periodId,
+        periodId: f.periodId,
+        reason: 'base_period_source_repair',
+        originalManifestSha256: digest(fs.readFileSync(f.manifestFile)),
+        fundingSha256: jsonHash(f.state.liveFunding),
+        ledgerStartedAt: f.state.startedAt,
+        wallet,
+        dataDir: f.dataDir,
+        stateSha256: jsonHash(f.state),
+        approvedAt: 3100,
+        sourceRepairMigration: {
+            previousRuntimeId: ptBound.runtimeId,
+            previousManifestSha256: digest(fs.readFileSync(ptManifestFile)),
+            previousContinuation: ptApproval,
+            previousContinuationSha256: jsonHash(ptApproval),
+        },
+    };
+    atomicJson(f.approvalFile, nextApproval);
+    const nextBound = bindRiskPeriod(bindRuntimeContinuation(nextCfg, f.env));
+    const afterNext = prepareBaseSourceRepair(f.state, nextBound, 3200);
+    assert.equal(afterNext.continuousOperation.runtimeId, nextBound.runtimeId);
+    assert.equal(afterNext.continuousOperationHistory.at(-2).reasonVerified, 'base_period_profit_taking_policy');
+    assert.equal(afterNext.continuousOperationHistory.at(-1).reasonVerified, 'base_period_source_repair');
 });
