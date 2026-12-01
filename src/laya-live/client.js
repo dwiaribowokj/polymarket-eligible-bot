@@ -3,16 +3,21 @@ import { ethers } from 'ethers';
 import { LayaRpcPool } from './rpc.js';
 import { TRANSPORT, OperationalError, fetchResponse, classifyError } from '../restart/network.js';
 import { prepareLimitOrder } from '@polymarket/client/actions';
-import { OrderSide, ctfMergePositionsCall, ctfRedeemPositionsCall } from '@polymarket/client';
+import { OrderSide, ctfMergePositionsCall, ctfRedeemPositionsCall, routerMergeCall, routerRedeemCall } from '@polymarket/client';
 import { OpenOrderSchema } from '@polymarket/bindings/clob';
 import { unwrap } from '@polymarket/types';
 import { normalizePostRejection } from './order-errors.js';
 import { profitTransferCall } from './profit-transaction.js';
 import { BtcSignal } from './signal.js';
+import { isV2PositionId, isV2BinaryConditionId, isV2BinaryMarket, v2ConditionBytes31 } from './protocol-v2.js';
 
 const ACTION_GAS_LIMIT = ethers.BigNumber.from(500000);
 const ACTION_FEE_CEILING = ethers.utils.parseUnits('1000', 'gwei');
 const CTF_HOLDINGS = ['function balanceOfBatch(address[],uint256[]) view returns (uint256[])'];
+const BINARY_MODULE_PAYOUT = [
+    'function hasResult(bytes31) view returns (bool)',
+    'function getResult(bytes31) view returns (uint256[])',
+];
 const ACTION_SAFE = new ethers.utils.Interface([
     'function nonce() view returns(uint256)',
     'function getTransactionHash(address,uint256,bytes,uint8,uint256,uint256,uint256,address,address,uint256) view returns(bytes32)',
@@ -85,11 +90,29 @@ export class LayaTradingClient extends TradingClient {
                 || !Number.isSafeInteger(Math.round(amount * 1e6)) || Math.abs(amount * 1e6 - Math.round(amount * 1e6)) > .00001)
             || !ethers.utils.isAddress(this.settings.wallet)) throw new OperationalError('invalid_action_request');
         try {
-            const call = kind === 'merge'
-                ? ctfMergePositionsCall(CONTRACTS.collateralAdapter, CONTRACTS.collateralToken,
-                    position.market.conditionId, BigInt(Math.round(amount * 1e6)))
-                : ctfRedeemPositionsCall(CONTRACTS.collateralAdapter, CONTRACTS.collateralToken, position.market.conditionId);
-            return await this.prepareSafeCall(call, { kind, amount });
+            let call, identity = { kind, amount };
+            if (isV2BinaryMarket(position.market)) {
+                if (kind === 'merge') {
+                    call = routerMergeCall(CONTRACTS.protocolV2Router, position.market.conditionId, BigInt(Math.round(amount * 1e6)));
+                } else {
+                    if (!Array.isArray(position.holdings) || position.holdings.length !== 2)
+                        throw new OperationalError('invalid_action_request');
+                    const held = position.holdings.map((value, index) => ({ value, index })).filter(row => Number.isFinite(row.value) && row.value > 0);
+                    if (held.length !== 1) throw new OperationalError('invalid_action_request');
+                    const { index: outcomeIndex, value: redeemShares } = held[0];
+                    const scaled = Math.round(redeemShares * 1e6);
+                    if (!Number.isSafeInteger(scaled) || scaled <= 0 || Math.abs(redeemShares * 1e6 - scaled) > .00001)
+                        throw new OperationalError('invalid_action_request');
+                    call = routerRedeemCall(CONTRACTS.protocolV2Router, position.market.conditionId, outcomeIndex, BigInt(scaled));
+                    identity = { kind, amount, outcomeIndex, redeemShares };
+                }
+            } else {
+                call = kind === 'merge'
+                    ? ctfMergePositionsCall(CONTRACTS.collateralAdapter, CONTRACTS.collateralToken,
+                        position.market.conditionId, BigInt(Math.round(amount * 1e6)))
+                    : ctfRedeemPositionsCall(CONTRACTS.collateralAdapter, CONTRACTS.collateralToken, position.market.conditionId);
+            }
+            return await this.prepareSafeCall(call, identity);
         } catch (error) { throw classifyError(error); }
     }
     async prepareProfitTransfer(intent) {
@@ -328,7 +351,18 @@ export class LayaTradingClient extends TradingClient {
     async payoutAtBlock(conditionId, block) {
         if (!/^0x[a-fA-F0-9]{64}$/.test(conditionId)) throw new OperationalError('invalid_payout_query');
         return this.rpc.read('official_payout', async (provider, blockTag) => {
-            const ctf = this.ctf.connect(provider), options = { blockTag };
+            const options = { blockTag };
+            if (isV2BinaryConditionId(conditionId)) {
+                const module = new ethers.Contract(CONTRACTS.binaryModule, BINARY_MODULE_PAYOUT, provider);
+                const id = v2ConditionBytes31(conditionId);
+                if (!(await module.hasResult(id, options))) return null;
+                const values = await module.getResult(id, options);
+                if (!Array.isArray(values) || values.length !== 2) return null;
+                const total = values[0].add(values[1]);
+                if (total.isZero()) return null;
+                return values.map(value => Number(value) / Number(total));
+            }
+            const ctf = this.ctf.connect(provider);
             const denominator = await ctf.payoutDenominator(conditionId, options);
             if (denominator.isZero()) return null;
             const values = await Promise.all([0, 1].map(index => ctf.payoutNumerators(conditionId, index, options)));
@@ -352,16 +386,28 @@ export class LayaTradingClient extends TradingClient {
         blockTag ??= await this.confirmedBlock();
         return this.rpc.read('wallet_holdings', async (provider, block) => {
             if (!ids.length) return [];
-            // One pinned ERC1155 read includes historical zero balances without a per-token RPC burst.
-            const balances = await new ethers.Contract(CONTRACTS.conditionalTokens, CTF_HOLDINGS, provider)
-                .balanceOfBatch(ids.map(() => this.settings.wallet), ids, { blockTag: block });
-            if (!Array.isArray(balances) || balances.length !== ids.length)
-                throw new OperationalError('invalid_holdings_batch', 'validation', { stage: 'wallet_holdings' });
-            return balances.map(value => {
-                if (!ethers.BigNumber.isBigNumber(value) || value.lt(0) || value.gt('9007199254740991'))
-                    throw new OperationalError('invalid_holdings_balance', 'validation', { stage: 'wallet_holdings' });
-                return Number(ethers.utils.formatUnits(value, 6));
-            });
+            const legacy = [], v2 = [];
+            ids.forEach((id, index) => (isV2PositionId(id) ? v2 : legacy).push({ id, index }));
+            const readBatch = async (address, items) => {
+                if (!items.length) return [];
+                const balances = await new ethers.Contract(address, CTF_HOLDINGS, provider)
+                    .balanceOfBatch(items.map(() => this.settings.wallet), items.map(row => row.id), { blockTag: block });
+                if (!Array.isArray(balances) || balances.length !== items.length)
+                    throw new OperationalError('invalid_holdings_batch', 'validation', { stage: 'wallet_holdings' });
+                return balances.map(value => {
+                    if (!ethers.BigNumber.isBigNumber(value) || value.lt(0) || value.gt('9007199254740991'))
+                        throw new OperationalError('invalid_holdings_balance', 'validation', { stage: 'wallet_holdings' });
+                    return Number(ethers.utils.formatUnits(value, 6));
+                });
+            };
+            const [legacyValues, v2Values] = await Promise.all([
+                readBatch(CONTRACTS.conditionalTokens, legacy),
+                readBatch(CONTRACTS.positionManager, v2),
+            ]);
+            const result = new Array(ids.length);
+            legacy.forEach((row, i) => { result[row.index] = legacyValues[i]; });
+            v2.forEach((row, i) => { result[row.index] = v2Values[i]; });
+            return result;
         }, blockTag, `holdings:${ids.join(',')}`);
     }
     async balance(blockTag) {

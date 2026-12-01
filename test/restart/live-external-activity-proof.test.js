@@ -74,7 +74,7 @@ test('manual buy is external cash and open inventory without an API or resolutio
     assert.deepEqual(result, { receipts: [{ hash: h(901), blockNumber: 150, blockHash: h(150),
         cash: -1.035, tokenIds: ['11'], holdings: [2] }], externalCashDelta: -1.035,
     tokenIds: ['11'], holdingsDeltas: [{ tokenId: '11', amount: 2 }], deposits: [], depositAmount: 0, checkpoint: to });
-    assert.equal(f.calls.filter(([kind]) => kind === 'logs').length, 4);
+    assert.equal(f.calls.filter(([kind]) => kind === 'logs').length, 6);
     assert.equal(f.calls.filter(([kind]) => kind === 'validate').length, 2);
 });
 
@@ -287,7 +287,7 @@ test('long offline scans cover every block once within a provider 100-block limi
         if (!scans.has(key)) scans.set(key, []);
         scans.get(key).push(filter);
     }
-    assert.equal(scans.size, 4);
+    assert.equal(scans.size, 6);
     for (const pages of scans.values()) {
         let next = from.blockNumber + 1;
         for (const page of pages) {

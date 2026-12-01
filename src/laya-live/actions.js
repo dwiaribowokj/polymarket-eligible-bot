@@ -1,6 +1,7 @@
 import { ethers } from 'ethers';
-import { ctfMergePositionsCall, ctfRedeemPositionsCall } from '@polymarket/client';
+import { ctfMergePositionsCall, ctfRedeemPositionsCall, routerMergeCall, routerRedeemCall } from '@polymarket/client';
 import { CONTRACTS } from '../restart/client.js';
+import { isV2BinaryMarket } from './protocol-v2.js';
 
 const HASH = /^0x[\da-f]{64}$/i, ADDRESS = /^0x[\da-f]{40}$/i;
 const HEX = /^0x(?:[\da-f]{2})*$/i, ZERO = ethers.constants.AddressZero;
@@ -48,11 +49,22 @@ export function persistedActionIdentity({ position, wallet, action }) {
         if (lower(ethers.utils.keccak256(action.raw)) !== lower(action.hash) || lower(tx.hash) !== lower(action.hash)
             || tx.chainId !== 137 || !same(tx.to, wallet) || !ADDRESS.test(tx.from || '') || !tx.value.isZero()
             || tx.gasLimit.lte(0) || tx.gasLimit.gt(500000)) return null;
-        const call = action.kind === 'merge'
-            ? ctfMergePositionsCall(CONTRACTS.collateralAdapter, CONTRACTS.collateralToken,
-                position.market.conditionId, units(action.amount))
-            : ctfRedeemPositionsCall(CONTRACTS.collateralAdapter, CONTRACTS.collateralToken, position.market.conditionId);
+        let call;
         if (action.kind === 'merge' ? units(action.amount) <= 0n : action.amount !== 0) return null;
+        if (isV2BinaryMarket(position.market)) {
+            if (action.kind === 'merge') {
+                call = routerMergeCall(CONTRACTS.protocolV2Router, position.market.conditionId, units(action.amount));
+            } else {
+                if (![0, 1].includes(action.outcomeIndex) || units(action.redeemShares) <= 0n) return null;
+                call = routerRedeemCall(CONTRACTS.protocolV2Router, position.market.conditionId,
+                    action.outcomeIndex, units(action.redeemShares));
+            }
+        } else {
+            call = action.kind === 'merge'
+                ? ctfMergePositionsCall(CONTRACTS.collateralAdapter, CONTRACTS.collateralToken,
+                    position.market.conditionId, units(action.amount))
+                : ctfRedeemPositionsCall(CONTRACTS.collateralAdapter, CONTRACTS.collateralToken, position.market.conditionId);
+        }
         const args = safe.decodeFunctionData('execTransaction', tx.data);
         if (lower(safe.encodeFunctionData('execTransaction', [...args])) !== lower(tx.data)
             || !same(args.to, call.to) || lower(args.data) !== lower(call.data)
@@ -93,8 +105,9 @@ function actionReceiptProof({ position, wallet, block, action, receipt }, allowP
                 || log.blockHash !== undefined && lower(log.blockHash) !== lower(receipt.blockHash)
                 || log.blockNumber !== undefined && log.blockNumber !== receipt.blockNumber) return null;
             previous = log.logIndex;
+            const tokenContract = isV2BinaryMarket(position.market) ? CONTRACTS.positionManager : CONTRACTS.conditionalTokens;
             const iface = same(log.address, wallet) ? safe : same(log.address, CONTRACTS.collateralToken) ? erc20
-                : same(log.address, CONTRACTS.conditionalTokens) ? ctf : null;
+                : same(log.address, tokenContract) ? ctf : null;
             if (!iface) continue;
             const event = Object.values(iface.events).find(fragment => lower(iface.getEventTopic(fragment)) === lower(log.topics[0]));
             if (!event) continue;

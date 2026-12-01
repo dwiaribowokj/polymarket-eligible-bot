@@ -1,5 +1,6 @@
 import { ethers } from 'ethers';
 import { CONTRACTS } from '../restart/client.js';
+import { isV2PositionId, isV2BinaryMarket } from './protocol-v2.js';
 
 // These proofs are deliberately restricted to Laya's one BUY in a standard
 // binary CTF market. An API response or a balance difference is never a fill.
@@ -29,6 +30,12 @@ const ctf = new ethers.utils.Interface([
 const safe = new ethers.utils.Interface([
     'event ExecutionSuccess(bytes32 txHash,uint256 payment)',
     'event ExecutionFailure(bytes32 txHash,uint256 payment)',
+]);
+const binaryModule = new ethers.utils.Interface([
+    'event PositionRedeemed(address indexed initiator,uint256 indexed positionId,address indexed recipient,uint256 amount,uint256 payout)',
+]);
+const autoRedeemV2 = new ethers.utils.Interface([
+    'event Redemption(address indexed from,uint256 indexed positionId,uint256 payout)',
 ]);
 const lower = value => typeof value === 'string' ? value.toLowerCase() : '';
 const addressIs = (a, b) => ADDRESS.test(a || '') && lower(a) === lower(b);
@@ -81,10 +88,12 @@ function receiptLogs(receipt, block, wallet = null) {
             || !/^0x(?:[\da-f]{2})*$/i.test(log.data || '')) throw new Error('invalid_log');
         previous = log.logIndex;
         const contract = lower(log.address);
-        const iface = addressIs(contract, CONTRACTS.standardExchange) ? exchange
+        const iface = addressIs(contract, CONTRACTS.standardExchange) || addressIs(contract, CONTRACTS.exchangeV3) ? exchange
             : addressIs(contract, CONTRACTS.collateralToken) ? erc20
-                : addressIs(contract, CONTRACTS.conditionalTokens) ? ctf
-                    : wallet && addressIs(contract, wallet) ? safe : null;
+                : addressIs(contract, CONTRACTS.conditionalTokens) || addressIs(contract, CONTRACTS.positionManager) ? ctf
+                    : addressIs(contract, CONTRACTS.binaryModule) ? binaryModule
+                        : addressIs(contract, CONTRACTS.autoRedeemOperator) ? autoRedeemV2
+                            : wallet && addressIs(contract, wallet) ? safe : null;
         if (!iface) continue;
         const event = Object.values(iface.events).find(fragment => iface.getEventTopic(fragment) === lower(log.topics[0]));
         if (event) decoded.push({ ...iface.parseLog(log), logIndex: log.logIndex, address: contract });
@@ -92,14 +101,14 @@ function receiptLogs(receipt, block, wallet = null) {
     return decoded;
 }
 
-function movement(logs, wallet, tokens) {
+function movement(logs, wallet, tokens, tokenContract = CONTRACTS.conditionalTokens) {
     let cash = 0n;
     const holdings = [0n, 0n];
     for (const log of logs) {
         if (log.name === 'Transfer' && addressIs(log.address, CONTRACTS.collateralToken)) {
             const sign = BigInt(Number(addressIs(log.args.to, wallet)) - Number(addressIs(log.args.from, wallet)));
             cash += sign * uint(log.args.value);
-        } else if (['TransferSingle', 'TransferBatch'].includes(log.name)) {
+        } else if (['TransferSingle', 'TransferBatch'].includes(log.name) && addressIs(log.address, tokenContract)) {
             const sign = BigInt(Number(addressIs(log.args.to, wallet)) - Number(addressIs(log.args.from, wallet)));
             if (!sign) continue;
             const ids = log.name === 'TransferBatch' ? log.args.ids : [log.args.id];
@@ -139,8 +148,9 @@ export function signedBuyOrderBounds(order, wallet) {
             tokenId: uint(signed.tokenId), makerAmount, takerAmount, side: 0,
             signatureType: uint(signed.signatureType), timestamp: uint(signed.timestamp),
             metadata: signed.metadata ?? ZERO_HASH, builder: signed.builder ?? ZERO_HASH };
-        const hash = ethers.utils._TypedDataEncoder.hash({ name: 'Polymarket CTF Exchange', version: '2',
-            chainId: 137, verifyingContract: CONTRACTS.standardExchange }, orderTypes, message);
+        const v2 = isV2PositionId(order.tokenId);
+        const hash = ethers.utils._TypedDataEncoder.hash({ name: 'Polymarket CTF Exchange', version: v2 ? '3' : '2',
+            chainId: 137, verifyingContract: v2 ? CONTRACTS.exchangeV3 : CONTRACTS.standardExchange }, orderTypes, message);
         return lower(hash) === lower(order.orderId) ? { makerAmount, takerAmount } : null;
     } catch { return null; }
 }
@@ -176,8 +186,13 @@ export function verifyOwnedFillReceipt({ position, wallet, block, receipt, owned
                 || principalBefore * bounds.takerAmount > settled * bounds.makerAmount
                 || order.settledPrincipal !== undefined && units(order.settledPrincipal) !== principalBefore) return null;
         }
+        const v2 = isV2PositionId(order.tokenId);
+        if (v2 && !isV2BinaryMarket(position.market)) return null;
+        const exchangeContract = v2 ? CONTRACTS.exchangeV3 : CONTRACTS.standardExchange;
+        const tokenContract = v2 ? CONTRACTS.positionManager : CONTRACTS.conditionalTokens;
         const logs = receiptLogs(receipt, block);
-        const fills = logs.filter(log => log.name === 'OrderFilled' && lower(log.args.orderHash) === lower(order.orderId));
+        const fills = logs.filter(log => log.name === 'OrderFilled'
+            && addressIs(log.address, exchangeContract) && lower(log.args.orderHash) === lower(order.orderId));
         if (!fills.length) return null;
         let principal = 0n, quantity = 0n, fees = 0n;
         for (const fill of fills) {
@@ -190,7 +205,7 @@ export function verifyOwnedFillReceipt({ position, wallet, block, receipt, owned
         if (bounds ? principalBefore + principal > bounds.makerAmount : quantity > shares - settled) return null;
         if (principal + fees > budget) return null;
         const expected = [0n, 0n]; expected[order.index] = quantity;
-        const observed = movement(logs, ctx.wallet, ctx.tokens);
+        const observed = movement(logs, ctx.wallet, ctx.tokens, tokenContract);
         if (observed.cash !== -(principal + fees) || !equal(observed.holdings, expected)) return null;
         const part = { orderId: order.orderId, index: order.index, shares: amount(quantity),
             price: Number(principal) / Number(quantity), principal: amount(principal), fee: amount(fees) };
@@ -246,11 +261,65 @@ export function verifyAutoRedeemReceipt({ position, wallet, block, payout, recei
             || units(order.settled) < ctx.holdings[heldIndex]) return null;
         const expectedCash = ctx.holdings.reduce((sum, value, i) => sum + value * BigInt(payout[i]), 0n);
         if (expectedCash < 0n) return null;
+        const v2 = isV2BinaryMarket(position.market);
+        const tokenContract = v2 ? CONTRACTS.positionManager : CONTRACTS.conditionalTokens;
         const logs = receiptLogs(receipt, block, wallet);
         const walletTokens = logs.filter(log => ['TransferSingle', 'TransferBatch'].includes(log.name)
+            && addressIs(log.address, tokenContract)
             && (addressIs(log.args.from, wallet) || addressIs(log.args.to, wallet)));
         const walletCash = logs.filter(log => log.name === 'Transfer'
+            && addressIs(log.address, CONTRACTS.collateralToken)
             && (addressIs(log.args.from, wallet) || addressIs(log.args.to, wallet)));
+        if (v2) {
+            if (walletTokens.length !== 1) return null;
+            const transfer = walletTokens[0];
+            if (transfer.name !== 'TransferSingle' || !addressIs(transfer.args.operator, CONTRACTS.autoRedeemOperator)
+                || !addressIs(transfer.args.from, wallet) || !addressIs(transfer.args.to, CONTRACTS.binaryModule)
+                || transfer.args.id.toString() !== ctx.tokens[heldIndex]
+                || uint(transfer.args.value) !== ctx.holdings[heldIndex]) return null;
+            let payment = null;
+            if (expectedCash > 0n) {
+                if (walletCash.length !== 1) return null;
+                payment = walletCash[0];
+                if (!addressIs(payment.args.from, CONTRACTS.autoRedeemOperator) || !addressIs(payment.args.to, wallet)
+                    || uint(payment.args.value) !== expectedCash || transfer.logIndex >= payment.logIndex) return null;
+            } else if (walletCash.length > 1 || (walletCash.length === 1
+                && (!addressIs(walletCash[0].args.from, CONTRACTS.autoRedeemOperator)
+                    || !addressIs(walletCash[0].args.to, wallet) || uint(walletCash[0].args.value) !== 0n
+                    || transfer.logIndex >= walletCash[0].logIndex))) {
+                return null;
+            } else if (walletCash.length === 1) {
+                payment = walletCash[0];
+            }
+            const operatorEvents = logs.filter(log => log.name === 'Redemption'
+                && addressIs(log.address, CONTRACTS.autoRedeemOperator)
+                && addressIs(log.args.from, wallet) && log.args.positionId.toString() === ctx.tokens[heldIndex]
+                && log.logIndex > (payment ? payment.logIndex : transfer.logIndex));
+            if (operatorEvents.length !== 1 || uint(operatorEvents[0].args.payout) !== expectedCash) return null;
+            const segmentEnd = payment ? payment.logIndex : operatorEvents[0].logIndex;
+            const segment = logs.filter(log => log.logIndex > transfer.logIndex && log.logIndex < segmentEnd);
+            const burns = segment.filter(log => log.name === 'TransferSingle'
+                && addressIs(log.address, CONTRACTS.positionManager)
+                && addressIs(log.args.operator, CONTRACTS.binaryModule)
+                && addressIs(log.args.from, CONTRACTS.binaryModule) && addressIs(log.args.to, ZERO));
+            const redeems = segment.filter(log => log.name === 'PositionRedeemed'
+                && addressIs(log.address, CONTRACTS.binaryModule));
+            if (burns.length !== 1 || redeems.length !== 1
+                || burns[0].args.id.toString() !== ctx.tokens[heldIndex]
+                || uint(burns[0].args.value) !== ctx.holdings[heldIndex]
+                || burns[0].logIndex >= redeems[0].logIndex
+                || segment.some(log => ['TransferSingle', 'TransferBatch'].includes(log.name)
+                    && addressIs(log.address, CONTRACTS.positionManager) && !burns.includes(log))) return null;
+            const redemption = redeems[0].args;
+            if (!addressIs(redemption.initiator, CONTRACTS.autoRedeemOperator)
+                || redemption.positionId.toString() !== ctx.tokens[heldIndex]
+                || !addressIs(redemption.recipient, CONTRACTS.autoRedeemOperator)
+                || uint(redemption.amount) !== ctx.holdings[heldIndex]
+                || uint(redemption.payout) !== expectedCash) return null;
+            const observed = movement(logs, ctx.wallet, ctx.tokens, tokenContract);
+            if (observed.cash !== expectedCash || !equal(observed.holdings, ctx.holdings.map(value => -value))) return null;
+            return result(receipt, observed.cash, observed.holdings);
+        }
         if (walletTokens.length !== 1 || walletCash.length !== 1) return null;
         const transfer = walletTokens[0], mint = walletCash[0];
         const isProtocolOperator = transfer.name === 'TransferBatch'
@@ -289,7 +358,7 @@ export function verifyAutoRedeemReceipt({ position, wallet, block, payout, recei
             || burns[0].logIndex >= redemption.logIndex
             || segment.some(log => ['TransferSingle', 'TransferBatch'].includes(log.name)
                 && !burns.includes(log))) return null;
-        const observed = movement(logs, ctx.wallet, ctx.tokens);
+        const observed = movement(logs, ctx.wallet, ctx.tokens, tokenContract);
         if (observed.cash !== expectedCash || !equal(observed.holdings, ctx.holdings.map(value => -value))) return null;
         return result(receipt, observed.cash, observed.holdings);
     } catch { return null; }

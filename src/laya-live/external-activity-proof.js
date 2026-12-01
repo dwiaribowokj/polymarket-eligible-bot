@@ -13,6 +13,7 @@ const integer = value => Number.isSafeInteger(value) && value >= 0;
 const token = value => typeof value === 'string' && /^[1-9]\d*$/.test(value)
     && value.length <= 78 && BigInt(value) <= (1n << 256n) - 1n;
 const collateral = lower(CONTRACTS.collateralToken), conditional = lower(CONTRACTS.conditionalTokens);
+const positionManager = lower(CONTRACTS.positionManager);
 const reserved = new Set(Object.values(CONTRACTS).map(lower));
 const max = BigInt(Number.MAX_SAFE_INTEGER);
 const erc20 = new ethers.utils.Interface(['event Transfer(address indexed from,address indexed to,uint256 value)']);
@@ -48,8 +49,9 @@ function sameLog(a, b) {
 
 function movementEvent(log) {
     const cash = same(log.address, collateral) && same(log.topics[0], transferTopic);
-    const single = same(log.address, conditional) && same(log.topics[0], singleTopic);
-    const batch = same(log.address, conditional) && same(log.topics[0], batchTopic);
+    const is1155 = same(log.address, conditional) || same(log.address, positionManager);
+    const single = is1155 && same(log.topics[0], singleTopic);
+    const batch = is1155 && same(log.topics[0], batchTopic);
     if (!cash && !single && !batch) return null;
     const abi = cash ? erc20 : ctf, name = cash ? 'Transfer' : single ? 'TransferSingle' : 'TransferBatch';
     let args;
@@ -106,6 +108,8 @@ export async function discoverExternalActivity(client, { wallet, from, to, known
         { kind: 'cash_out', contract: collateral, incoming: false, topics: [transferTopic, ownerTopic] },
         { kind: 'ctf_in', contract: conditional, incoming: true, topics: [[singleTopic, batchTopic], null, null, ownerTopic] },
         { kind: 'ctf_out', contract: conditional, incoming: false, topics: [[singleTopic, batchTopic], null, ownerTopic] },
+        { kind: 'pm_in', contract: positionManager, incoming: true, topics: [[singleTopic, batchTopic], null, null, ownerTopic] },
+        { kind: 'pm_out', contract: positionManager, incoming: false, topics: [[singleTopic, batchTopic], null, ownerTopic] },
     ];
     const found = new Map(), directions = new Map();
     for (let first = start.number + 1; first <= end.number; first += EXTERNAL_ACTIVITY_SCAN.chunkBlocks) {
