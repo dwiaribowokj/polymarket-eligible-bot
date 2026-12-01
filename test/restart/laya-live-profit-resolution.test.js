@@ -130,7 +130,7 @@ for (const [name, mutate, code] of [
     ['provider wrong output currency', f => { f.metadata.requests[0].data.metadata.currencyOut.currency.address = BRIDGE.sourceToken; }, 'bridge_relay_mapping_mismatch'],
     ['provider wrong output amount', f => { f.metadata.requests[0].data.metadata.currencyOut.amount = '4999999'; }, 'fill_mismatch'],
     ['provider output beyond pinned block', f => { f.metadata.requests[0].data.outTxs[0].block = 201; }, 'fill_unconfirmed'],
-    ['long scan', f => { f.args.block = 100101; }, 'scan_limit'],
+    ['long scan without operations in window', f => { f.args.block = 100101; f.args.primary.transactionHash = H(999); }, 'scan_limit'],
 ]) test(`resolver rejects ${name}`, async () => {
     const f = fixture(); mutate(f);
     await assert.rejects(resolveBridgeDestination(f.args), error => error.code?.endsWith(code) && error.stage === 'bridge_correlation');
@@ -201,5 +201,35 @@ test('Relay Retry-After reaches the coordinator without an early retry', async (
         await assert.rejects(resolveBridgeDestination(f.args), error => error.code === 'bridge_relay_mapping_unavailable'
             && error.category === 'rate_limit' && error.retryAfter === 60 && error.httpStatus === 429);
         assert.equal(calls, 1);
+    } finally { globalThis.fetch = previousFetch; }
+});
+
+test('Relay HTTP 404 falls back to strict on-chain Relay solver vault + orderId correlation even beyond maxScanBlocks', async () => {
+    const f = fixture(), previousFetch = globalThis.fetch;
+    delete f.args.relayLookup;
+    f.args.block = 120000;
+    f.receipt(payoutHash, 116, [f.transfer(BRIDGE.destinationToken, route.relaySolver, recipient, '5000000')]);
+    f.txs.set(payoutHash, { hash: payoutHash, blockNumber: 116, blockHash: H(1116), transactionIndex: 2,
+        chainId: 137, from: caller, to: BRIDGE.destinationToken, value: ethers.constants.Zero,
+        data: token.encodeFunctionData('transferFrom', [route.relaySolver, recipient, '5000000']) + orderId.slice(2) });
+    globalThis.fetch = async () => ({ ok: false, status: 404, headers: new Headers() });
+    try {
+        const result = await resolveBridgeDestination(f.args);
+        assert.equal(result.transactionHash, payoutHash);
+        assert.equal(result.destinationAmountUnits, '5000000');
+        assert.equal(result.correlation.orderId, orderId);
+        assert.equal(result.correlation.relayRequestId, orderId);
+        // Bounded early-stop scan: only 1 EntryPoint chunk + 4 flow chunks + 1 fill chunk
+        assert.ok(f.calls.length <= 10);
+    } finally { globalThis.fetch = previousFetch; }
+});
+
+test('Relay HTTP 404 on-chain fallback rejects non-solver sender or wrong orderId suffix', async () => {
+    const f = fixture(), previousFetch = globalThis.fetch;
+    delete f.args.relayLookup;
+    globalThis.fetch = async () => ({ ok: false, status: 404, headers: new Headers() });
+    try {
+        await assert.rejects(resolveBridgeDestination(f.args), error => error.code === 'bridge_relay_mapping_unavailable'
+            && error.httpStatus === 404);
     } finally { globalThis.fetch = previousFetch; }
 });

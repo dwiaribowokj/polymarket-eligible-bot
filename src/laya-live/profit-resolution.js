@@ -10,7 +10,8 @@ export const BRIDGE_RESOLUTION = Object.freeze({
     entryPoint: '0x4337084d9e255ff0702461cf8895ce9e3b5ff108',
     intermediateToken: '0x2791bca1f2de4661ed88a30c99a7a9449aa84174',
     depository: '0x4cd00e387622c35bddb9b4c962c136462338bc31',
-    chunkBlocks: 100, maxScanBlocks: 10000, maxLogs: 1000, budgetMs: 30000,
+    relaySolver: '0xf70da97812cb96acdf810712aa562db8dfa3dbef',
+    chunkBlocks: 100, maxScanBlocks: 10000, maxFillScanBlocks: 500, maxLogs: 1000, budgetMs: 30000,
 });
 const lower = value => typeof value === 'string' ? value.toLowerCase() : '';
 const address = value => /^0x[\da-f]{40}$/i.test(value || '') && lower(value) !== ethers.constants.AddressZero;
@@ -185,8 +186,8 @@ export async function resolveBridgeDestination({ client, operation, primary, int
     receiptShape(sourceReceipt, operation.transfer.hash, block);
     const source = await canonicalReceipt(operation.transfer.hash, sourceReceipt);
     const sourceLog = exactTransfer(source, BRIDGE.sourceToken, operation.quote.wallet, operation.address, '5000000');
-    if (block - source.blockNumber + 1 > BRIDGE_RESOLUTION.maxScanBlocks) fail('bridge_correlation_scan_limit');
-    async function scan(filter, fromBlock, toBlock) {
+    const exceedsScanLimit = block - source.blockNumber + 1 > BRIDGE_RESOLUTION.maxScanBlocks;
+    async function scan(filter, fromBlock, toBlock, { stopWhen = null } = {}) {
         const logs = [];
         // ethers v5 accepts one address per getLogs call. Keep one shared
         // result limit across the separate token requests and block pages.
@@ -206,11 +207,19 @@ export async function resolveBridgeDestination({ client, operation, primary, int
                     logs.push(log);
                 }
             }
+            if (stopWhen && stopWhen(logs)) break;
         }
         return logs;
     }
+    const opScanEnd = Math.min(block, source.blockNumber + BRIDGE_RESOLUTION.maxScanBlocks - 1);
+    const hasOp = (logs, targetHash) => logs.some(log => same(log.address, BRIDGE_RESOLUTION.entryPoint)
+        && same(log.topics?.[0], userTopic) && same(log.topics?.[1], targetHash));
     const operationLogs = await scan({ address: BRIDGE_RESOLUTION.entryPoint,
-        topics: [userTopic, [primary.transactionHash, intermediate.transactionHash], topicAddress(operation.address)] }, source.blockNumber, block);
+        topics: [userTopic, [primary.transactionHash, intermediate.transactionHash], topicAddress(operation.address)] },
+        source.blockNumber, opScanEnd,
+        exceedsScanLimit ? { stopWhen: logs => hasOp(logs, primary.transactionHash) && hasOp(logs, intermediate.transactionHash) } : {});
+    if (exceedsScanLimit && (!hasOp(operationLogs, primary.transactionHash) || !hasOp(operationLogs, intermediate.transactionHash)))
+        fail('bridge_correlation_scan_limit');
     const lookup = async row => {
         const found = operationLogs.filter(log => same(log.address, BRIDGE_RESOLUTION.entryPoint)
             && same(log.topics?.[0], userTopic) && same(log.topics?.[1], row.transactionHash));
@@ -237,13 +246,52 @@ export async function resolveBridgeDestination({ client, operation, primary, int
     const request = decode(events, 'RelayErc20Deposit', requests[0]);
     if (!same(request.from, operation.address) || !same(request.token, BRIDGE_RESOLUTION.intermediateToken)
         || request.amount.toString() !== '5000000' || !hash(request.id)) fail('bridge_correlation_relay_deposit_mismatch');
-    let providerResponse;
-    try { checkBudget(); providerResponse = await relayLookup(lower(deposit.receipt.transactionHash)); checkBudget(); }
-    catch (error) {
-        if (error instanceof OperationalError) throw error;
-        fail('bridge_relay_mapping_unavailable');
+    let providerMapping;
+    try {
+        checkBudget();
+        const providerResponse = await relayLookup(lower(deposit.receipt.transactionHash));
+        checkBudget();
+        providerMapping = relayMapping(providerResponse, operation, recipient, deposit.receipt, request.id);
+    } catch (error) {
+        if (error instanceof OperationalError && error.code === 'bridge_relay_mapping_unavailable' && error.httpStatus === 404) {
+            // Relay /requests/v2 retired (HTTP 404). Fall back to strict on-chain
+            // correlation against Relay's Polygon solver vault + exact orderId suffix.
+            const fillScanEnd = Math.min(block, deposit.receipt.blockNumber + BRIDGE_RESOLUTION.maxFillScanBlocks - 1);
+            const matches = new Map();
+            const sighash = erc20.getSighash('transferFrom'), suffix = lower(request.id).slice(2);
+            for (let start = deposit.receipt.blockNumber; start <= fillScanEnd; start += BRIDGE_RESOLUTION.chunkBlocks) {
+                const end = Math.min(fillScanEnd, start + BRIDGE_RESOLUTION.chunkBlocks - 1);
+                const candidates = await scan({ address: BRIDGE.destinationToken,
+                    topics: [transferTopic, topicAddress(BRIDGE_RESOLUTION.relaySolver), topicAddress(recipient)] }, start, end);
+                for (const log of candidates) {
+                    if (position(log, deposit.receipt) <= 0) continue;
+                    const candidateHash = lower(log.transactionHash);
+                    if (matches.has(candidateHash)) continue;
+                    const candidateTx = await pinned(provider => provider.getTransaction(candidateHash), `bridge_tx:${candidateHash}`);
+                    const candidateData = lower(candidateTx?.data ?? candidateTx?.input);
+                    if (!candidateTx || !same(candidateTx.hash, candidateHash) || candidateTx.chainId !== 137
+                        || !same(candidateTx.to, BRIDGE.destinationToken) || candidateData.length !== 2 + 8 + 64 * 4
+                        || candidateData.slice(0, 10) !== sighash || !candidateData.endsWith(suffix)) continue;
+                    try {
+                        if (!ethers.BigNumber.from(candidateTx.value ?? 0).isZero()) continue;
+                        const decoded = erc20.decodeFunctionData('transferFrom', candidateData.slice(0, 2 + 8 + 64 * 3));
+                        if (!same(decoded.from, BRIDGE_RESOLUTION.relaySolver) || !same(decoded.to, recipient)
+                            || decoded.amount.isZero() || decoded.amount.gt(BRIDGE_MAX_OUTPUT_UNITS)) continue;
+                        matches.set(candidateHash, { requestId: lower(request.id), destinationHash: candidateHash,
+                            destinationBlock: log.blockNumber, destinationAmountUnits: decoded.amount.toString() });
+                    } catch { continue; }
+                }
+                if (matches.size > 0) break;
+            }
+            if (matches.size > 1) fail('bridge_correlation_fill_ambiguous');
+            if (matches.size !== 1) throw error;
+            providerMapping = [...matches.values()][0];
+        } else if (error instanceof OperationalError) {
+            throw error;
+        } else {
+            fail('bridge_relay_mapping_unavailable');
+        }
     }
-    const providerMapping = relayMapping(providerResponse, operation, recipient, deposit.receipt, request.id);
     // Extra funds entering/leaving this withdrawal address make fungible-token
     // provenance ambiguous. Require the four exact movements of this operation.
     const flowFilters = [[transferTopic, topicAddress(operation.address)], [transferTopic, null, topicAddress(operation.address)]];

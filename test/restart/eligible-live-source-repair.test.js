@@ -1024,3 +1024,34 @@ test('settled BUY position source repair rejects active position without autoRed
         assert.throws(() => prepareBaseSourceRepair(f.state, f.bind(), 2100), /eligible_source_repair_unproven/);
     });
 });
+
+test('base source repair admits a confirmed in_transit profit withdrawal when flat and rejects unconfirmed/prepared withdrawals', async t => {
+    const { reserveProfitWithdrawal, applyProfitWithdrawalSource } = await import('../../src/laya-live/profit-accounting.js');
+    const f = fixture(t);
+    f.state.position = null;
+    f.state.cash = 30;
+    f.state.completed = [{ slug: 'm1', traded: true, pnl: 30, uncertain: false, pendingTrades: false }];
+    const sourceHash = `0x${'a'.repeat(64)}`, blockHash = `0x${'b'.repeat(64)}`;
+    const recipient = f.env.LAYA_PROFIT_RECIPIENT.toLowerCase();
+    const policy = { recipient, asset: 'USDC', chunkUsd: 5, retainUsd: f.config.profitTaking.retainUsd };
+    const reserved = reserveProfitWithdrawal(f.state, policy, { id: 'w-transit', hash: sourceHash, createdAt: 1800,
+        amountUsd: 5, gasReserveUsd: 0.05, feeReserveUsd: 0.05, openOrders: [] });
+    const inTransit = applyProfitWithdrawalSource(reserved, { id: 'w-transit', hash: sourceHash, recipient, asset: 'USDC',
+        amountUsd: 5, status: 'confirmed', tokenDebitUsd: 5, feeUsd: 0, gasUsd: 0.002, blockNumber: 120, blockHash });
+    Object.assign(f.state, inTransit);
+    f.state.profitTakingControl = {
+        ...f.state.profitTakingControl,
+        operation: { id: 'w-transit', createdAt: 1800, stage: 'in_transit', transfer: { hash: sourceHash } },
+    };
+    f.repin();
+    const config = f.bind(), before = structuredClone(f.state);
+    const next = prepareBaseSourceRepair(f.state, config, 2100);
+    assert.deepEqual(f.state, before);
+    assert.equal(next.continuousOperation.runtimeId, config.runtimeId);
+    assert.deepEqual(next.profitTaking, before.profitTaking);
+    assert.deepEqual(next.profitTakingControl, before.profitTakingControl);
+
+    f.state.profitTakingControl.operation.stage = 'prepared';
+    f.repin();
+    assert.throws(() => prepareBaseSourceRepair(f.state, f.bind(), 2100), /eligible_source_repair_unproven/);
+});

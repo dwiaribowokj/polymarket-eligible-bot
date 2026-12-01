@@ -61,6 +61,18 @@ function settledAwaitingProtocolRedemption(state) {
         && (!state.reconciliationFaults || !Object.keys(state.reconciliationFaults).length);
 }
 
+function confirmedInTransitWithdrawal(state) {
+    const pending = state.profitTaking?.pending, op = state.profitTakingControl?.operation;
+    return state.position === null
+        && record(pending) && record(op)
+        && typeof pending.id === 'string' && pending.id.length > 0 && pending.id === op.id
+        && pending.stage === 'in_transit' && op.stage === 'in_transit'
+        && record(pending.sourceReceipt) && pending.sourceReceipt.status === 'confirmed'
+        && typeof pending.sourceReceipt.hash === 'string' && pending.sourceReceipt.hash.length > 0
+        && pending.sourceReceipt.hash.toLowerCase() === op.transfer?.hash?.toLowerCase()
+        && (!state.reconciliationFaults || !Object.keys(state.reconciliationFaults).length);
+}
+
 // Run under the pilot lock with the service stopped. Only runtime lineage moves;
 // the ordinary reconciler must still prove and complete any empty reservation.
 export function prepareBaseSourceRepair(state, config, now = Date.now()) {
@@ -75,7 +87,7 @@ export function prepareBaseSourceRepair(state, config, now = Date.now()) {
         || operation.enabledAt > approval.approvedAt
         || !externalActivityCandidate(config, state)
         || state.position != null && state.position.orders.length !== 0 && !settledAwaitingProtocolRedemption(state)
-        || state.profitTaking?.pending != null || state.profitTakingControl?.operation != null
+        || (state.profitTaking?.pending != null || state.profitTakingControl?.operation != null) && !confirmedInTransitWithdrawal(state)
         || !state.ai?.providers || Object.values(state.ai.providers).some(provider => !provider || provider.pending)
         || state.continuousOperationHistory != null && !Array.isArray(state.continuousOperationHistory)
         || state.continuousOperationHistory?.some(row => !row || row.nextRuntimeId === config.runtimeId)) fail();
