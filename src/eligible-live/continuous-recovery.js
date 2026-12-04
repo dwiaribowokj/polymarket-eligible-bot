@@ -144,7 +144,9 @@ export async function readAutomaticExternalAccount(config, state, client, accoun
                 .includes(Math.round(actual))) fail();
         if (position.size > 0) excluded.push(structuredClone(position));
     }
-    if (Object.entries(balances).some(([token, value]) => value > 0 && !seen.has(token))) fail();
+    // Polymarket's positions API omits sub-0.01 residual dust shares even though
+    // ExternalActivityReconciler.proof() already verified every token on-chain.
+    if (Object.entries(balances).some(([token, value]) => value >= 0.01 && !seen.has(token))) fail();
     const api = account.checks?.find(row => row.name === 'authenticated_order_trade_api')?.detail;
     const orders = api?.orders || account.openOrders;
     const owned = state.completed.flatMap(row => row.orders || []).map(order => order.orderId).filter(Boolean);

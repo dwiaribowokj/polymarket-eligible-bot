@@ -336,6 +336,23 @@ test('automatic recovery accepts booked manual inventory, reused completed token
     assert.deepEqual(f.financial, []);
 });
 
+test('automatic recovery tolerates sub-0.01 residual manual dust omitted by positions API when verified on-chain', async t => {
+    const f = automaticInventory(fixture(t));
+    f.state.externalWalletActivity.receipts.push({
+        hash: `0x${'c'.repeat(64)}`, blockNumber: 112, blockHash: `0x${'d'.repeat(64)}`,
+        cash: 0, tokenIds: ['99'], holdings: [0.005807],
+    });
+    f.state.externalWalletActivity.automatic.holdings.push({ tokenId: '99', amount: 0.005807 });
+    f.manualHoldings['99'] = 0.005807;
+    f.store.save();
+    assert.equal(await f.recovery.tick(), true);
+    assert.equal(f.state.stopped, null);
+    const proof = f.state.stopHistory.at(-1).walletProof;
+    assert.equal(proof.externalInventoryProof.source, 'automatic_manual_ctf');
+    assert.ok(proof.externalInventoryProof.holdings.some(row => row.tokenId === '99' && row.amount === 0.005807));
+    assert.deepEqual(f.financial, []);
+});
+
 test('automatic recovery keeps the stop for unknown inventory, pending trades, and malformed orders', async t => {
     const changes = {
         'unknown inventory': f => { f.positions.push({ tokenId: '33', size: 1 }); },
