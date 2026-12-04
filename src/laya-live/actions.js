@@ -17,6 +17,11 @@ const ctf = new ethers.utils.Interface([
     'event TransferSingle(address indexed operator,address indexed from,address indexed to,uint256 id,uint256 value)',
     'event TransferBatch(address indexed operator,address indexed from,address indexed to,uint256[] ids,uint256[] values)',
 ]);
+const nativeToken = '0x0000000000000000000000000000000000001010';
+const native = new ethers.utils.Interface([
+    'event LogFeeTransfer(address indexed token,address indexed from,address indexed to,uint256 amount,uint256 input1,uint256 input2,uint256 output1,uint256 output2)',
+]);
+const nativeFeeTopic = lower(native.getEventTopic('LogFeeTransfer'));
 const safeTypes = { SafeTx: [ ['to', 'address'], ['value', 'uint256'], ['data', 'bytes'], ['operation', 'uint8'],
     ['safeTxGas', 'uint256'], ['baseGas', 'uint256'], ['gasPrice', 'uint256'], ['gasToken', 'address'],
     ['refundReceiver', 'address'], ['nonce', 'uint256'] ].map(([name, type]) => ({ name, type })) };
@@ -96,7 +101,7 @@ function actionReceiptProof({ position, wallet, block, action, receipt }, allowP
             || !Array.isArray(position.market.tokens) || position.market.tokens.length !== 2
             || new Set(position.market.tokens).size !== 2 || position.market.tokens.some(token => !/^\d+$/.test(token))
             || position.holdings?.length !== 2) return null;
-        let cash = 0n, previous = -1;
+        let cash = 0n, previous = -1, nonFeeLogs = 0;
         const holdings = [0n, 0n], executions = [];
         for (const log of receipt.logs) {
             if (!ADDRESS.test(log?.address || '') || !Number.isSafeInteger(log.logIndex) || log.logIndex <= previous
@@ -105,6 +110,19 @@ function actionReceiptProof({ position, wallet, block, action, receipt }, allowP
                 || log.blockHash !== undefined && lower(log.blockHash) !== lower(receipt.blockHash)
                 || log.blockNumber !== undefined && log.blockNumber !== receipt.blockNumber) return null;
             previous = log.logIndex;
+            if (same(log.address, nativeToken) && lower(log.topics[0]) === nativeFeeTopic) {
+                // Polygon's native fee hook survives an outer revert.
+                const args = native.decodeEventLog('LogFeeTransfer', log.data, log.topics), fee = uint(args.amount);
+                const encoded = native.encodeEventLog(native.getEvent('LogFeeTransfer'), [...args]);
+                if (!same(args.token, nativeToken) || !same(args.from, identity.signer)
+                    || !ADDRESS.test(args.to || '') || same(args.to, ZERO) || same(args.to, wallet) || same(args.to, identity.signer)
+                    || uint(args.input1) - uint(args.output1) !== fee
+                    || uint(args.output2) - uint(args.input2) !== fee
+                    || lower(encoded.data) !== lower(log.data) || encoded.topics.length !== log.topics.length
+                    || encoded.topics.some((topic, index) => lower(topic) !== lower(log.topics[index]))) return null;
+                continue;
+            }
+            nonFeeLogs++;
             const tokenContract = isV2BinaryMarket(position.market) ? CONTRACTS.positionManager : CONTRACTS.conditionalTokens;
             const iface = same(log.address, wallet) ? safe : same(log.address, CONTRACTS.collateralToken) ? erc20
                 : same(log.address, tokenContract) ? ctf : null;
@@ -132,7 +150,7 @@ function actionReceiptProof({ position, wallet, block, action, receipt }, allowP
             }
         }
         const success = receipt.status === 1 && executions.length === 1 && executions[0] === 'ExecutionSuccess';
-        const failure = receipt.status === 0 && receipt.logs.length === 0
+        const failure = receipt.status === 0 && nonFeeLogs === 0
             || receipt.status === 1 && executions.length === 1 && executions[0] === 'ExecutionFailure';
         if (!success && !failure) return null;
         let awaitingProtocolRedemption = false;

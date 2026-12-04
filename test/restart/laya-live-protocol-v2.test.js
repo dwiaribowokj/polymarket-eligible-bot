@@ -166,4 +166,28 @@ test('persistedActionIdentity and verifyActionReceipt verify Protocol V3 protoco
     assert.equal(proof.status, 'confirmed');
     assert.equal(proof.cash, 0);
     assert.deepEqual(proof.holdings, [0, -5]);
+
+    // Polygon outer revert (status: 0) emits native MRC20 LogFeeTransfer from signer
+    const feeContract = '0x0000000000000000000000000000000000001010';
+    const validator = '0x2000000000000000000000000000000000000002';
+    const nativeIface = new ethers.utils.Interface([
+        'event LogFeeTransfer(address indexed token,address indexed from,address indexed to,uint256 amount,uint256 input1,uint256 input2,uint256 output1,uint256 output2)',
+    ]);
+    const revertedReceipt = {
+        ...receipt, status: 0,
+        logs: [mkLog(feeContract, nativeIface, 'LogFeeTransfer', [feeContract, SIGNER.address, validator, 1000, 5000, 2000, 4000, 3000], 1, hash, 120, blockHash)],
+    };
+    const revertProof = verifyActionReceipt({ position, wallet: WALLET, block: 125, action, receipt: revertedReceipt });
+    assert.ok(revertProof);
+    assert.equal(revertProof.status, 'failed');
+    assert.equal(revertProof.cash, 0);
+    assert.deepEqual(revertProof.holdings, [0, 0]);
+    assert.ok(revertProof.gas > 0);
+
+    // Reject outer revert with extra non-fee log
+    const badRevertReceipt = {
+        ...revertedReceipt,
+        logs: [...revertedReceipt.logs, mkLog(WALLET, safeIface, 'ExecutionSuccess', [safeHash, 0], 2, hash, 120, blockHash)],
+    };
+    assert.equal(verifyActionReceipt({ position, wallet: WALLET, block: 125, action, receipt: badRevertReceipt }), null);
 });
