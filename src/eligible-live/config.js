@@ -10,6 +10,7 @@ import { bindRiskPeriod } from './period.js';
 import { bindRuntimeContinuation } from './continuation.js';
 import { validateEligibleEntryFilter } from './entry-cost-cap.js';
 import { ELIGIBLE_BUFFER_POLICY, validateEligibleEntryPolicy } from './entry-buffer.js';
+import { ELIGIBLE_TWAP_FAIR_VALUE_DEFAULTS, validateEligibleTwapFairValuePolicy } from './entry-twap-fair-value.js';
 
 const digest = value => crypto.createHash('sha256').update(value).digest('hex');
 
@@ -61,30 +62,46 @@ export function loadEligibleConfig(env = process.env) {
         throw new Error('invalid_eligible_entry_cost_cap');
     if (env.ELIGIBLE_ENTRY_BUFFER !== undefined && !['true', 'false'].includes(env.ELIGIBLE_ENTRY_BUFFER))
         throw new Error('invalid_eligible_entry_buffer');
+    if (env.ELIGIBLE_ENTRY_TWAP_FAIR_VALUE !== undefined
+        && !['true', 'false'].includes(env.ELIGIBLE_ENTRY_TWAP_FAIR_VALUE))
+        throw new Error('invalid_eligible_entry_twap_fair_value');
+    if (env.ELIGIBLE_FAST_EXECUTION !== undefined
+        && !['true', 'false'].includes(env.ELIGIBLE_FAST_EXECUTION))
+        throw new Error('invalid_eligible_fast_execution');
     if (env.ELIGIBLE_ENTRY_BINANCE_LEAD_VETO !== undefined
         && !['true', 'false'].includes(env.ELIGIBLE_ENTRY_BINANCE_LEAD_VETO))
         throw new Error('invalid_eligible_entry_binance_lead_veto');
-    if (env.ELIGIBLE_ENTRY_BUFFER === 'true' && env.ELIGIBLE_ENTRY_COST_CAP === 'true')
+    const twapFairValue = env.ELIGIBLE_ENTRY_TWAP_FAIR_VALUE === 'true';
+    const fastExecution = env.ELIGIBLE_FAST_EXECUTION === 'true';
+    if ([env.ELIGIBLE_ENTRY_BUFFER === 'true', env.ELIGIBLE_ENTRY_COST_CAP === 'true', twapFairValue].filter(Boolean).length > 1)
         throw new Error('eligible_entry_filters_conflict');
     if (env.ELIGIBLE_ENTRY_COST_CAP_MAX !== undefined) {
         if (!['0.82', '0.85'].includes(env.ELIGIBLE_ENTRY_COST_CAP_MAX))
             throw new Error('invalid_eligible_entry_cost_cap_max');
-        if (env.ELIGIBLE_ENTRY_COST_CAP !== 'true')
+        if (env.ELIGIBLE_ENTRY_COST_CAP !== 'true' && !twapFairValue)
             throw new Error('eligible_entry_cost_cap_max_requires_enabled_cap');
     }
     const binanceLeadVeto = env.ELIGIBLE_ENTRY_BINANCE_LEAD_VETO === 'true';
-    if (binanceLeadVeto) {
+    if (binanceLeadVeto && !twapFairValue) {
         if (env.ELIGIBLE_ENTRY_COST_CAP !== 'true')
             throw new Error('eligible_entry_binance_lead_veto_requires_enabled_cap');
         if (env.ELIGIBLE_ENTRY_BUFFER === 'true')
             throw new Error('eligible_entry_filters_conflict');
     }
-    const entryFilter = env.ELIGIBLE_ENTRY_BUFFER === 'true'
+    const entryFilter = twapFairValue
+        ? validateEligibleTwapFairValuePolicy({
+            ...ELIGIBLE_TWAP_FAIR_VALUE_DEFAULTS,
+            maxCostPerShare: Number(env.ELIGIBLE_ENTRY_COST_CAP_MAX ?? '0.82'),
+            gasUsd: base.paperGasUsd,
+        }, { gasUsd: base.paperGasUsd })
+        : env.ELIGIBLE_ENTRY_BUFFER === 'true'
         ? validateEligibleEntryPolicy({ ...ELIGIBLE_BUFFER_POLICY }, { gasUsd: base.paperGasUsd })
         : env.ELIGIBLE_ENTRY_COST_CAP === 'true' ? validateEligibleEntryFilter({
         version: 'full-fill-all-in-cost-cap-v1', maxCostPerShare: Number(env.ELIGIBLE_ENTRY_COST_CAP_MAX ?? '0.85'),
         gasUsd: base.paperGasUsd, basis: 'full_fill_at_frozen_limit',
         ...(binanceLeadVeto ? { binanceLeadVeto: ELIGIBLE_BINANCE_LEAD_VETO } : {}) }, { gasUsd: base.paperGasUsd }) : null;
+    const executionSlots = twapFairValue ? [90, 60, 50, 40, 30, 20] : [90, 60, 30];
+    const executionLatencyMs = fastExecution ? 0 : 250;
     const policy = { schema: 1, provider: 'eligible', model: ELIGIBLE_MODEL,
         aiSource: 'deterministic-eligible-v1', inference: false,
         capital: null, capitalAllocation: 'available_balance', minimumBalance: 0,
@@ -93,11 +110,13 @@ export function loadEligibleConfig(env = process.env) {
         activation: 'explicit_run_live_only', paperEvidence: 'report_only',
         guards: { automaticActivation: false, explicitActivation: true,
             persistentPilotStop: true, sharedPilotHistory: true, recoveryWithoutNewEntries: true },
-        execution: { slots: [90, 60, 30], slotToleranceMs: 2000, historyMs: 180000,
+        execution: { slots: executionSlots, slotToleranceMs: 2000, historyMs: 180000,
             snapshotWaitMs: 2000, snapshotAgeTargetMs: 1600, snapshotSlotReserveMs: 100,
-            decisionMs: 3000, dataAgeMs: 5000, latencyMs: 250, settlementMs: 2500, inferenceReserveMs: 150,
+            decisionMs: 3000, dataAgeMs: 5000, latencyMs: executionLatencyMs, settlementMs: 2500, inferenceReserveMs: 150,
             executionBook: 'validated-websocket', limitSlippageTicks: 1, limitSlippageUsd: 0.01,
-            providerMetadataMs: 300000, gasUsd: base.paperGasUsd } };
+            providerMetadataMs: 300000, gasUsd: base.paperGasUsd,
+            ...(fastExecution ? { fastExecution: true } : {}),
+            ...(twapFairValue ? { minEntryPrice: 0.45, lastMinEntryPrice: 0.45 } : {}) } };
     if (continuousTrading) policy.continuousTrading = true;
     if (entryFilter) policy.entryFilter = entryFilter;
     const sources = eligibleSources(), id = digest(JSON.stringify({ policy, sources, profitTaking })).slice(0, 16);

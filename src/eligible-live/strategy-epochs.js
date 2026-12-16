@@ -21,7 +21,10 @@ export function initializeEligibleStrategyEpoch(state, config, now = Date.now())
     const epoch = { id: createHash('sha256').update(JSON.stringify(identity)).digest('hex').slice(0, 16),
         ...identity, policy: structuredClone(config.policy), cashAtStart: state.cash,
         reason: config.policy.entryFilter.version === 'direction-volatility-buffer-v1'
-            ? 'fresh_entry_buffer' : 'fresh_entry_cost_cap' };
+            ? 'fresh_entry_buffer'
+            : config.policy.entryFilter.version === 'closing-twap-fair-value-v1'
+                ? 'fresh_entry_twap_fair_value'
+                : 'fresh_entry_cost_cap' };
     state.strategyEpochs = [epoch]; state.currentStrategyEpochId = epoch.id;
     return epoch;
 }

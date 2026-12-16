@@ -28,10 +28,10 @@ export function loadProfitTakingConfig(env = process.env) {
     const trigger = env.LAYA_PROFIT_TRIGGER || 'realized_profit';
     if (!['realized_profit', 'wallet_balance'].includes(trigger)) fail('invalid_profit_taking_trigger');
     const thresholdRaw = env.LAYA_PROFIT_THRESHOLD_USD;
-    if (thresholdRaw !== undefined && (!['15', '13.5'].includes(thresholdRaw) || trigger !== 'wallet_balance'))
+    if (thresholdRaw !== undefined && (!['15', '13.5', '20'].includes(thresholdRaw) || trigger !== 'wallet_balance'))
         fail('invalid_profit_taking_threshold');
-    const thresholdUsd = thresholdRaw === '13.5' ? 13.5 : 15;
-    const retainUsd = trigger === 'wallet_balance' ? (thresholdUsd === 13.5 ? 8.5 : 10) : 20;
+    const thresholdUsd = thresholdRaw === '20' ? 20 : thresholdRaw === '13.5' ? 13.5 : 15;
+    const retainUsd = trigger === 'wallet_balance' ? (thresholdUsd === 20 ? 15 : thresholdUsd === 13.5 ? 8.5 : 10) : 20;
     const lossEnabled = env.LAYA_PROFIT_LOSS_PROTECTION_ENABLED || 'false';
     if (!['true', 'false'].includes(lossEnabled) || lossEnabled === 'true' && trigger !== 'wallet_balance')
         fail('invalid_profit_taking_loss_protection');
@@ -40,9 +40,11 @@ export function loadProfitTakingConfig(env = process.env) {
         fail('invalid_profit_taking_recipient');
     if (enabled === 'true' && !recipient) fail('profit_taking_recipient_required');
     const lossProtection = lossEnabled === 'true'
-        ? (thresholdUsd === 13.5
-            ? { beforeTradeMinUsd: 13, afterLossMinUsd: 9, amountUsd: 5 }
-            : { beforeTradeMinUsd: 14, afterLossMinUsd: 10, amountUsd: 5 })
+        ? (thresholdUsd === 20
+            ? { beforeTradeMinUsd: 19, afterLossMinUsd: 15, amountUsd: 5 }
+            : thresholdUsd === 13.5
+                ? { beforeTradeMinUsd: 13, afterLossMinUsd: 9, amountUsd: 5 }
+                : { beforeTradeMinUsd: 14, afterLossMinUsd: 10, amountUsd: 5 })
         : null;
     return { enabled: enabled === 'true', recipient: recipient?.toLowerCase() ?? null,
         asset: 'USDC', chainId: 137, chunkUsd: 5, retainUsd,

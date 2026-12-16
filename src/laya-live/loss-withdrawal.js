@@ -19,9 +19,11 @@ const lossIdentity = (state, rowIndex, rowSha256) => digest({ baseline: state.ba
 export function lossProtectionPolicy(policy) {
     const value = policy?.lossProtection;
     if (value === undefined) return null;
-    const expected = policy.thresholdUsd === 13.5 && policy.retainUsd === 8.5
-        ? { beforeTradeMinUsd: 13, afterLossMinUsd: 9, amountUsd: 5 }
-        : { beforeTradeMinUsd: 14, afterLossMinUsd: 10, amountUsd: 5 };
+    const expected = policy.thresholdUsd === 20 && policy.retainUsd === 15
+        ? { beforeTradeMinUsd: 19, afterLossMinUsd: 15, amountUsd: 5 }
+        : policy.thresholdUsd === 13.5 && policy.retainUsd === 8.5
+            ? { beforeTradeMinUsd: 13, afterLossMinUsd: 9, amountUsd: 5 }
+            : { beforeTradeMinUsd: 14, afterLossMinUsd: 10, amountUsd: 5 };
     if (policy.trigger !== 'wallet_balance' || !value || typeof value !== 'object' || Array.isArray(value)
         || Object.keys(value).sort().join(',') !== 'afterLossMinUsd,amountUsd,beforeTradeMinUsd'
         || value.beforeTradeMinUsd !== expected.beforeTradeMinUsd

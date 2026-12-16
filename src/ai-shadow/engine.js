@@ -12,7 +12,7 @@ export function candidateChecks(market, books, config, cash, now, requireDepth=t
         if(market.minimum>config.shares+EPS)return skip('minimum_exceeds_fixed_shares');
         if((market.end-now)/1000<10 || (market.end-now)/1000>90)return skip('outside_entry_window');
         const snapshotPrice=book.asks[0]?.price,tick=market.ticks?.[index] || market.tick;
-        const minimum=market.end-now<=20000?0.80:0.72;
+        const minimum=market.end-now<=20000?(config.lastMinEntryPrice??0.80):(config.minEntryPrice??0.72);
         if(!Number.isFinite(snapshotPrice))return skip('missing_executable_ask');
         if(snapshotPrice<minimum-EPS)return skip('ask_below_entry_minimum');
         if(snapshotPrice>0.90+EPS)return skip('ask_above_entry_maximum');

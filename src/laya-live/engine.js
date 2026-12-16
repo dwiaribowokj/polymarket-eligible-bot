@@ -20,6 +20,8 @@ import { continuousRecoveryReadCandidate } from '../eligible-live/continuous-rec
 import { ELIGIBLE_BUFFER_POLICY, assertEligibleEntryPolicy, eligibleEntryPolicy,
     prepareEligibleEntryBuffer } from '../eligible-live/entry-buffer.js';
 import { assertEligibleBinanceLeadLive, prepareEligibleBinanceLead } from '../eligible-live/entry-cost-cap.js';
+import { ELIGIBLE_TWAP_FAIR_VALUE_VERSION, assertEligibleTwapFairValueLive,
+    prepareEligibleTwapFairValue } from '../eligible-live/entry-twap-fair-value.js';
 
 const invalidData = code => ['stale_laya_input', 'late_laya_response', 'entry_metadata_changed', 'execution_metadata_changed_or_expired',
     'execution_token_mismatch', 'execution_tick_mismatch', 'execution_book_stale_or_future',
@@ -76,7 +78,8 @@ function decisionProvider(config) {
 function eligibleAdmissionReason(snapshot, config, now) {
     // Deterministic filters do not spend an AI inference budget before wallet validation.
     const decisionReserveMs = eligibleEntryPolicy(config) ? 0 : config.ai.decisionMs;
-    const maxAgeMs = config.ai.dataAgeMs - decisionReserveMs - 250 - (config.ai.inferenceReserveMs ?? 150);
+    const execLatencyMs = config.ai.latencyMs ?? 250;
+    const maxAgeMs = config.ai.dataAgeMs - decisionReserveMs - execLatencyMs - (config.ai.inferenceReserveMs ?? 150);
     const inputAge = now - snapshot.observedAt;
     const validationAge = now - Math.min(snapshot.validation.at, snapshot.validation.tickVerifiedAt ?? Infinity);
     if (inputAge < 0 || inputAge > maxAgeMs) return 'insufficient_input_headroom';
@@ -102,7 +105,8 @@ export function initializeAI(state, config) {
     const provider = decisionProvider(config);
     if (provider === 'eligible') eligibleEntryPolicy(config);
     if (state.decisionProvider && state.decisionProvider !== provider) throw new Error('live_provider_identity_mismatch');
-    if (provider === 'eligible' && (config.ai?.decisionProtocol || config.ai?.latencyMs !== 250
+    const expectedLatency = config.policy?.execution?.fastExecution === true ? 0 : 250;
+    if (provider === 'eligible' && (config.ai?.decisionProtocol || config.ai?.latencyMs !== expectedLatency
         || Object.keys(state.ai?.providers || {}).some(name => name !== provider)))
         throw new Error('invalid_eligible_configuration');
     state.decisionProvider = provider;
@@ -122,10 +126,12 @@ export function entryGuard({ state, config, market, snapshot, decision, spec, bo
     const provider = decisionProvider(config);
     const entryFilter = provider === 'eligible'
         ? assertEligibleEntryPolicy({ snapshot, config, now, market, spec, decision }) : null;
+    const multiSideEligible = provider === 'eligible'
+        && eligibleEntryPolicy(config)?.version === ELIGIBLE_TWAP_FAIR_VALUE_VERSION;
     const validIdentity = provider === 'eligible'
         ? state.decisionProvider === provider && snapshot.provider === provider && decision.provider === provider
             && decision.model === 'deterministic-eligible-v1' && decision.inferenceAttempted === false
-            && snapshot.allowed.length === 1
+            && (multiSideEligible ? snapshot.allowed.length >= 1 && snapshot.allowed.length <= 2 : snapshot.allowed.length === 1)
         : ['typed-decisions', 'convaiinnovations/laya-typed-decisions', 'laya-typed-decisions'].includes(decision.model);
     if (decision.status !== 'ok' || decision.snapshotId !== snapshot.snapshotId
         || !['BUY_UP', 'BUY_DOWN'].includes(decision.action) || !validIdentity)
@@ -134,7 +140,8 @@ export function entryGuard({ state, config, market, snapshot, decision, spec, bo
         snapshot.decisionProtocol?.[key] !== value || decision[key] !== value))
         throw new Error('live_decision_protocol_mismatch');
     assertDecisionTiming(snapshot, config, now);
-    if (provider === 'eligible' && now < snapshot.decisionReceivedAt + 250)
+    const execLatencyMs = config.ai.latencyMs ?? 250;
+    if (provider === 'eligible' && execLatencyMs > 0 && now < snapshot.decisionReceivedAt + execLatencyMs)
         throw new Error('eligible_execution_latency_pending');
     if (metadataIdentity(market) !== snapshot.validation.identity) throw new Error('entry_metadata_changed');
     const index = decision.action === 'BUY_UP' ? 0 : 1;
@@ -612,6 +619,7 @@ export class LayaLiveEngine extends MaintenanceEngine {
         if (provider === 'eligible') {
             prepareEligibleEntryBuffer(snapshot, market, this.client.btc, this.config);
             prepareEligibleBinanceLead(snapshot, this.binanceLead ?? this.providers?.binanceLead ?? null, this.config, now);
+            prepareEligibleTwapFairValue(snapshot, market, this.client.btc, this.binanceLead ?? this.providers?.binanceLead ?? null, this.config, now);
         }
         this.ai.snapshots.push(snapshot); this.ai.slots[key].status = 'observed';
         this.ai.slots[key].snapshotId = snapshotId;
@@ -635,7 +643,10 @@ export class LayaLiveEngine extends MaintenanceEngine {
             return decision;
         });
         const metadataStartedAt = Date.now();
-        const metadataTask = this.client.warmOrderMetadata(allowed[0]).finally(() => {
+        const metadataTask = (allowed.length === 1
+            ? this.client.warmOrderMetadata(allowed[0])
+            : Promise.all(allowed.map(order => this.client.warmOrderMetadata(order)))
+        ).finally(() => {
             snapshot.metadataWarmupMs = Date.now() - metadataStartedAt;
         });
         // Both RPC values use ONE confirmed block. Metadata warmup stops at
@@ -677,8 +688,9 @@ export class LayaLiveEngine extends MaintenanceEngine {
         const spec = { ...selected, kind: 'taker' };
         this.entryContext = { market, snapshot, decision, wallet: walletResult.value };
         if (provider === 'eligible') {
+            const execLatencyMs = this.config.ai.latencyMs ?? 250;
             const sourceAt = Math.min(snapshot.observedAt, validation.at, validation.tickVerifiedAt ?? Infinity);
-            if (Date.now() - sourceAt + 250 + (this.config.ai.inferenceReserveMs ?? 150) > this.config.ai.dataAgeMs) {
+            if (Date.now() - sourceAt + execLatencyMs + (this.config.ai.inferenceReserveMs ?? 150) > this.config.ai.dataAgeMs) {
                 disposition('insufficient_execution_headroom'); return;
             }
             snapshot.executionStage = 'execution_latency';
@@ -719,7 +731,8 @@ export class LayaLiveEngine extends MaintenanceEngine {
     async awaitExecutionLatency(snapshot) {
         // Match the paper comparator's minimum execution latency while wallet
         // reads overlap it. validate() then checks the current book and clock.
-        const delayMs = snapshot.decisionReceivedAt + 250 - Date.now();
+        const execLatencyMs = this.config?.ai?.latencyMs ?? 250;
+        const delayMs = snapshot.decisionReceivedAt + execLatencyMs - Date.now();
         if (delayMs > 0) await new Promise(resolve => setTimeout(resolve, delayMs));
     }
     assertSignal(market, order, now) {
@@ -778,8 +791,12 @@ export class LayaLiveEngine extends MaintenanceEngine {
             if ((this.entryContext.wallet.spendable ?? this.entryContext.wallet.balance) + EPS < spec.cost)
                 throw new OperationalError('entry_wallet_insufficient', 'opportunity', { stage: 'wallet_read' });
             this.assertSignal(market, spec, Date.now());
-            if (decisionProvider(this.config) === 'eligible')
+            if (decisionProvider(this.config) === 'eligible') {
                 assertEligibleBinanceLeadLive(this.binanceLead ?? this.providers?.binanceLead ?? null, this.config, spec, Date.now(), snapshot);
+                assertEligibleTwapFairValueLive({ market, btc: this.client.btc,
+                    binanceLead: this.binanceLead ?? this.providers?.binanceLead ?? null,
+                    config: this.config, spec, snapshot, now: Date.now() });
+            }
             // Recheck after any awaited tick verification. Never refresh source timestamps.
             validatedStreamBooks(this.books, market, snapshot.validation, Date.now(), this.config.ai.dataAgeMs);
             this.assertEntryClock();

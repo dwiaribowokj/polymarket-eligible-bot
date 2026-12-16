@@ -39,7 +39,8 @@ function policyIdentity(policy) {
     const lossProtection = lossProtectionPolicy(policy);
     const validWalletPair = walletTriggered && policy.asset === 'USDC'
         && (units(policy.retainUsd) === 10n * SCALE && units(policy.thresholdUsd) === 15n * SCALE
-            || units(policy.retainUsd) === 8500000n && units(policy.thresholdUsd) === 13500000n);
+            || units(policy.retainUsd) === 8500000n && units(policy.thresholdUsd) === 13500000n
+            || units(policy.retainUsd) === 15n * SCALE && units(policy.thresholdUsd) === 20n * SCALE);
     if (!policy || !ADDRESS.test(policy.recipient || '') || /^0x0{40}$/i.test(policy.recipient)
         || !['pUSD', 'USDC'].includes(policy.asset)
         || ![undefined, 'realized_profit', 'wallet_balance'].includes(policy.trigger)

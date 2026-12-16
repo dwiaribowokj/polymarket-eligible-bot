@@ -25,7 +25,10 @@ export class EligibleLiveProvider {
         if (name !== 'eligible') throw new Error('eligible_only');
         const at = this.clock(), status = this.closed ? 'closed' : this.state.eligible?.disabled ? 'disabled' : 'ok';
         const entryFilter = status === 'ok' ? evaluateEligibleEntryPolicy(snapshot, this.config, at) : null;
-        const action = status === 'ok' && (!entryFilter || entryFilter.pass) ? eligibleAction(snapshot?.allowed) : 'SKIP';
+        const filterAction = entryFilter?.pass && ['BUY_UP', 'BUY_DOWN'].includes(entryFilter.metrics?.action)
+            ? entryFilter.metrics.action : null;
+        const action = status === 'ok' && (!entryFilter || entryFilter.pass)
+            ? (filterAction || eligibleAction(snapshot?.allowed)) : 'SKIP';
         return { provider: 'eligible', model: ELIGIBLE_MODEL, snapshotId: snapshot?.snapshotId,
             status, action, executable: action !== 'SKIP', inferenceAttempted: false,
             ...(entryFilter ? { entryFilter, ...(entryFilter.reason ? { reason: entryFilter.reason } : {}) } : {}),

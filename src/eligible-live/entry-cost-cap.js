@@ -122,7 +122,10 @@ function validateEligibleBinanceLeadContext(snapshot, policy, settings, now) {
 
 function costCapEntryPolicy(config) {
     const rawPolicy = config.policy ? config.policy.entryFilter : config.entryFilter;
-    if (!rawPolicy || rawPolicy.version !== ELIGIBLE_ENTRY_FILTER_VERSION) return null;
+    if (!rawPolicy) return null;
+    if (rawPolicy.version === 'closing-twap-fair-value-v1')
+        return rawPolicy.binanceLeadVeto ? rawPolicy : null;
+    if (rawPolicy.version !== ELIGIBLE_ENTRY_FILTER_VERSION) return null;
     return eligibleEntryFilter(config);
 }
 

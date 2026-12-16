@@ -4,6 +4,8 @@ import { ENTRY_FILTER_POLICY, evaluateEntryFilter } from '../decision-paper/entr
 import { OperationalError } from '../restart/network.js';
 import { validateEligibleEntryFilter, validateEligibleEntrySnapshot,
     evaluateEligibleEntryCostCap, assertEligibleEntryCostCap } from './entry-cost-cap.js';
+import { ELIGIBLE_TWAP_FAIR_VALUE_VERSION, validateEligibleTwapFairValuePolicy,
+    evaluateEligibleTwapFairValue, assertEligibleTwapFairValue } from './entry-twap-fair-value.js';
 
 export const ELIGIBLE_BUFFER_POLICY = Object.freeze({ ...ENTRY_FILTER_POLICY, requireObservedClosing: true });
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -19,6 +21,7 @@ const freeze = value => {
 };
 
 export function validateEligibleEntryPolicy(policy, options) {
+    if (policy?.version === ELIGIBLE_TWAP_FAIR_VALUE_VERSION) return validateEligibleTwapFairValuePolicy(policy, options);
     if (policy?.version !== ELIGIBLE_BUFFER_POLICY.version) return validateEligibleEntryFilter(policy, options);
     if (!record(policy) || Object.keys(policy).length !== Object.keys(ELIGIBLE_BUFFER_POLICY).length
         || Object.entries(ELIGIBLE_BUFFER_POLICY).some(([key, value]) => policy[key] !== value))
@@ -89,6 +92,8 @@ function bufferSnapshot(snapshot, config, now, market) {
 
 export function evaluateEligibleEntryPolicy(snapshot, config, now, { market, spec } = {}) {
     const policy = eligibleEntryPolicy(config);
+    if (policy?.version === ELIGIBLE_TWAP_FAIR_VALUE_VERSION)
+        return evaluateEligibleTwapFairValue(snapshot, config, now, { market, spec });
     if (policy?.version !== ELIGIBLE_BUFFER_POLICY.version)
         return evaluateEligibleEntryCostCap(snapshot, config, now, { market, spec });
     const base = { policy, inputHash: typeof snapshot?.inputHash === 'string' ? snapshot.inputHash : null,
@@ -109,7 +114,10 @@ export function evaluateEligibleEntryPolicy(snapshot, config, now, { market, spe
 }
 
 export function assertEligibleEntryPolicy({ snapshot, config, now, market, spec, decision }) {
-    if (eligibleEntryPolicy(config)?.version !== ELIGIBLE_BUFFER_POLICY.version)
+    const version = eligibleEntryPolicy(config)?.version;
+    if (version === ELIGIBLE_TWAP_FAIR_VALUE_VERSION)
+        return assertEligibleTwapFairValue({ snapshot, config, now, market, spec, decision });
+    if (version !== ELIGIBLE_BUFFER_POLICY.version)
         return assertEligibleEntryCostCap({ snapshot, config, now, market, spec, decision });
     const verdict = evaluateEligibleEntryPolicy(snapshot, config, now, { market, spec });
     let reason = verdict.reason;
