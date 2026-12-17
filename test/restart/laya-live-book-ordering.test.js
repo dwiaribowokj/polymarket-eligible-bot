@@ -192,10 +192,18 @@ test('a cached payload cannot hide a late equal-time conflict after an interveni
     assert.equal(f.stream.readyAt, null); assert.ok(gap(f));
 });
 
-test('conflicting complete snapshots at the same timestamp require a reset', () => {
+test('ordered current same-millisecond complete snapshots retain websocket receive order while late conflicts reset', () => {
     const f = fixture(); f.pair(); const at = f.now, generation = f.stream.generation;
-    f.advance(100); f.ingest(f.book('up', { timestamp: at, asks: [level(.78, 11)] }));
-    assert.equal(f.stream.books.size, 0); assert.equal(f.stream.generation, generation + 1); assert.ok(gap(f));
+    f.advance(50); f.ingest(f.book('up', { timestamp: at, asks: [level(.78, 11)] }));
+    assert.ok(f.up()); assert.equal(sizes(f.up(), 'asks')['0.78'], 11);
+    assert.equal(f.stream.generation, generation); assert.equal(gap(f), undefined);
+
+    // Also allow delta at T followed by authoritative full snapshot at T in receive order (!late)
+    f.advance(10); const t2 = f.now;
+    f.ingest(f.delta(t2, [['up', 'SELL', .78, 15]]));
+    f.advance(20); f.ingest(f.book('up', { timestamp: t2, asks: [level(.78, 12)] }));
+    assert.ok(f.up()); assert.equal(sizes(f.up(), 'asks')['0.78'], 12);
+    assert.equal(f.stream.generation, generation); assert.equal(gap(f), undefined);
 });
 
 test('a repeated full timestamp must match its stored complete cut even when it matches newer merged depth', () => {

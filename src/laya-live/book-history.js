@@ -261,11 +261,11 @@ export class LiveBookHistory {
         }
         if (receivedAt - at > AGE_MS) return this._mutationFault('invalid_or_stale_timestamp', type, context);
         if (old?.tickAt !== undefined && at < old.tickAt) return this._ambiguous('uncovered_pre_tick_snapshot', type, at, receivedAt, old);
-        if (old && at === old.fullAt && (!sameMap(bids, old.fullBids) || !sameMap(asks, old.fullAsks)))
+        if (old && at === old.fullAt && late && (!sameMap(bids, old.fullBids) || !sameMap(asks, old.fullAsks)))
             return this._ambiguous('equal_time_snapshot_conflict', type, at, receivedAt, old);
         const assignments = { bids: new Map(), asks: new Map() }, merged = { bids: new Map(bids), asks: new Map(asks) };
         for (const side of ['bids', 'asks']) for (const [price, version] of old?.assignments?.[side] ?? []) {
-            if (version.at === at && (merged[side].get(price) ?? 0) !== version.size)
+            if (version.at === at && late && (merged[side].get(price) ?? 0) !== version.size)
                 return this._ambiguous('equal_time_snapshot_conflict', type, at, receivedAt, old);
             if (version.at <= at) continue;
             assignments[side].set(price, version);
